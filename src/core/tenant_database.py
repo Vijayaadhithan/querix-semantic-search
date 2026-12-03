@@ -243,6 +243,7 @@ def load_storage_config(
     pgvector_hnsw_ef_construction = int(pgvector_hnsw.get("ef_construction", 64))
     pgvector_hnsw_ef_search = int(pgvector_hnsw.get("ef_search", 100))
     pgvector_query_mode = str(pgvector.get("query_mode", "legacy")).strip().casefold()
+    pgvector_query_budget_ms = int(pgvector.get("query_budget_ms", 0))
     pgvector_prewarm_on_startup = bool(pgvector.get("prewarm_on_startup", False))
     pgvector_prewarm_mode = str(pgvector.get("prewarm_mode", "read")).strip().casefold()
     if pgvector_hnsw_m <= 0:
@@ -259,6 +260,10 @@ def load_storage_config(
         raise ValueError(
             f"Tenant {company_id!r} pgvector query_mode must be "
             "legacy, shadow, or optimized"
+        )
+    if pgvector_query_budget_ms < 0:
+        raise ValueError(
+            f"Tenant {company_id!r} pgvector query_budget_ms must be nonnegative"
         )
     if pgvector_prewarm_mode not in {"buffer", "read", "prefetch"}:
         raise ValueError(
@@ -284,6 +289,8 @@ def load_storage_config(
         pgvector_hnsw_ef_construction=pgvector_hnsw_ef_construction,
         pgvector_hnsw_ef_search=pgvector_hnsw_ef_search,
         pgvector_query_mode=pgvector_query_mode,
+        pgvector_query_budget_ms=pgvector_query_budget_ms,
+        pgvector_typed_price_filters=bool(pgvector.get("typed_price_filters", False)),
         pgvector_city_membership=bool(pgvector.get("city_membership", False)),
         pgvector_prewarm_on_startup=pgvector_prewarm_on_startup,
         pgvector_prewarm_mode=pgvector_prewarm_mode,

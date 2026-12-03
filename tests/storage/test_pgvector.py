@@ -8,6 +8,7 @@ import pytest
 from storage import pgvector as pgvector_store
 from storage.pgvector import PgVectorCollection
 from storage.postgres import PostgresRuntimeConfig
+from storage.vector_filters import _metadata_filter_sql
 from storage.vector_query import _optimized_query_rows
 
 
@@ -626,6 +627,69 @@ def test_pgvector_optimized_broad_filter_uses_iterative_hnsw(
     assert not any(
         sql.startswith("WITH nearest AS MATERIALIZED") for sql, _params in statements
     )
+
+
+def test_typed_price_probe_keeps_ranking_predicates_and_shares_sql_deadline(
+    monkeypatch,
+):
+    clock = iter([10.0, 10.25])
+    monkeypatch.setattr("storage.vector_query.time.monotonic", lambda: next(clock))
+    where = {
+        "$and": [
+            {"city_id": 129},
+            {"main_category_name": "Automotive Professionals"},
+            {"rental_fee": {"$gte": 650}},
+        ]
+    }
+    rank_filter, rank_params = _metadata_filter_sql(where)
+    probe_filter, probe_params = _metadata_filter_sql(where, typed_price_filters=True)
+    statements = []
+
+    class Cursor:
+        @property
+        def connection(self):
+            return self
+
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, query, params=None):
+            statements.append((" ".join(query.split()), params))
+
+        def fetchone(self):
+            return {"eligible_count": 101}
+
+        def fetchall(self):
+            return [{"id": "candidate"}]
+
+    rows, strategy, count = _optimized_query_rows(
+        "vectors",
+        Cursor(),
+        vector_literal="[0.1,0.2]",
+        n_results=100,
+        where_clause=f"WHERE {rank_filter}",
+        filter_clause=rank_filter,
+        filter_params=rank_params,
+        where=where,
+        exact_filter_max_rows=100,
+        post_filter_n_results=None,
+        deadline=11.0,
+        probe_where_clause=f"WHERE {probe_filter}",
+        probe_filter_params=probe_params,
+    )
+
+    assert (rows, strategy, count) == ([{"id": "candidate"}], "hnsw_filtered", 101)
+    assert "filter_city_id = %s" in statements[2][0]
+    assert "filter_main_category = %s" in statements[2][0]
+    assert "filter_rental_fee >= %s" in statements[2][0]
+    assert statements[2][1] == ("129", "Automotive Professionals", 650.0, 101)
+    assert "metadata ->> 'rental_fee'" in statements[4][0]
+    assert statements[4][1] == ("[0.1,0.2]", *rank_params, "[0.1,0.2]", 100)
+    assert [params for query, params in statements if "set_config" in query] == [
+        (1000,),
+        (750,),
+    ]
 
 
 @pytest.mark.parametrize(

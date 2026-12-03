@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from storage.vector_typed_filters import RENTAL_FEE_PATTERN, TYPED_FILTER_COLUMNS
+
 FILTER_INDEX_KEYS = (
     "main_category_name",
     "subcategory_name",
@@ -24,14 +26,27 @@ def _metadata_key_literal(key: str) -> str:
     return "'" + key.replace("'", "''") + "'"
 
 
-def _metadata_filter_sql(where: dict[str, Any] | None) -> tuple[str, list[Any]]:
+def _has_rental_fee_range(where: dict[str, Any] | None) -> bool:
+    if not where:
+        return False
+    if "$and" in where:
+        return any(_has_rental_fee_range(child) for child in where["$and"])
+    fee = where.get("rental_fee")
+    return isinstance(fee, dict) and bool(fee.keys() & {"$gte", "$lte"})
+
+
+def _metadata_filter_sql(
+    where: dict[str, Any] | None, *, typed_price_filters: bool = False
+) -> tuple[str, list[Any]]:
     if not where:
         return "", []
     if "$and" in where:
         clauses = []
         params: list[Any] = []
         for child in where["$and"]:
-            clause, child_params = _metadata_filter_sql(child)
+            clause, child_params = _metadata_filter_sql(
+                child, typed_price_filters=typed_price_filters
+            )
             if clause:
                 clauses.append(f"({clause})")
                 params.extend(child_params)
@@ -40,8 +55,12 @@ def _metadata_filter_sql(where: dict[str, Any] | None) -> tuple[str, list[Any]]:
     params: list[Any] = []
     for key, expected in where.items():
         key_literal = _metadata_key_literal(str(key))
+        json_expression = f"metadata ->> {key_literal}"
+        column = TYPED_FILTER_COLUMNS.get(key) if typed_price_filters else None
+        # Keep text equality and IN on the original JSON text for numeric fees.
+        text_expression = column if column and key != "rental_fee" else json_expression
         if not isinstance(expected, dict):
-            clauses.append(f"metadata ->> {key_literal} = %s")
+            clauses.append(f"{text_expression} = %s")
             params.append(str(expected))
             continue
         for operator, value in expected.items():
@@ -51,18 +70,22 @@ def _metadata_filter_sql(where: dict[str, Any] | None) -> tuple[str, list[Any]]:
                     clauses.append("FALSE")
                 else:
                     placeholders = ", ".join(["%s"] * len(values))
-                    clauses.append(f"metadata ->> {key_literal} IN ({placeholders})")
+                    clauses.append(f"{text_expression} IN ({placeholders})")
                     params.extend(values)
             elif operator in {"$gte", "$lte"}:
                 comparator = ">=" if operator == "$gte" else "<="
+                if key == "rental_fee" and column:
+                    clauses.append(f"{column} {comparator} %s")
+                    params.append(float(value))
+                    continue
                 clauses.append(
-                    f"(metadata ->> {key_literal}) ~ %s "
-                    f"AND (metadata ->> {key_literal})::double precision "
+                    f"({json_expression}) ~ %s "
+                    f"AND ({json_expression})::double precision "
                     f"{comparator} %s"
                 )
                 params.extend(
                     (
-                        r"^-?[0-9]+(\.[0-9]+)?$",
+                        RENTAL_FEE_PATTERN,
                         float(value),
                     )
                 )

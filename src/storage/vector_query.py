@@ -2,12 +2,33 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import nullcontext
 from typing import Any
 
 from storage.vector_filters import (
     _filter_uses_index,
 )
+
+
+def _set_statement_budget(cursor, deadline: float | None) -> None:
+    if deadline is None:
+        return
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms < 1:
+        raise TimeoutError("PostgreSQL vector SQL budget expired")
+    cursor.execute(
+        """
+        SELECT set_config(
+            'statement_timeout',
+            LEAST(%s, NULLIF(setting::integer, 0))::text,
+            false
+        )
+        FROM pg_settings
+        WHERE name = 'statement_timeout'
+        """,
+        (remaining_ms,),
+    )
 
 
 def _has_city_filter(where: dict[str, Any]) -> bool:
@@ -28,6 +49,7 @@ def _legacy_query_rows(
     where: dict[str, Any] | None,
     exact_filter_max_rows: int | None,
     post_filter_n_results: int | None,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None]:
     rows = None
     strategy = "hnsw"
@@ -38,6 +60,7 @@ def _legacy_query_rows(
         and exact_filter_max_rows > 0
         and _filter_uses_index(where)
     ):
+        _set_statement_budget(cursor, deadline)
         cursor.execute(
             f"""
             WITH eligible AS MATERIALIZED (
@@ -101,6 +124,7 @@ def _legacy_query_rows(
             active_where_clause = ""
             active_filter_params = []
             active_n_results = max(n_results, post_filter_n_results)
+        _set_statement_budget(cursor, deadline)
         cursor.execute(
             f"""
             SELECT id, document, metadata,
@@ -134,6 +158,9 @@ def _optimized_query_rows(
     exact_filter_max_rows: int | None,
     post_filter_n_results: int | None,
     city_membership_sql: str | None = None,
+    deadline: float | None = None,
+    probe_where_clause: str | None = None,
+    probe_filter_params: list[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None]:
     strategy = "hnsw"
     eligible_rows: int | None = None
@@ -157,10 +184,20 @@ def _optimized_query_rows(
         # to this probe on the query's dedicated autocommit connection.
         city_probe = not use_membership and _has_city_filter(where)
         count_table = city_membership_sql if use_membership else table_sql
-        count_where = "WHERE city_id = %s" if use_membership else where_clause
+        count_where = (
+            "WHERE city_id = %s"
+            if use_membership
+            else probe_where_clause or where_clause
+        )
+        count_params = (
+            filter_params
+            if use_membership or probe_filter_params is None
+            else probe_filter_params
+        )
         with cursor.connection.transaction() if city_probe else nullcontext():
             if city_probe:
                 cursor.execute("SET LOCAL enable_seqscan = off")
+            _set_statement_budget(cursor, deadline)
             cursor.execute(
                 f"""
                 SELECT COUNT(*) AS eligible_count
@@ -171,13 +208,14 @@ def _optimized_query_rows(
                     LIMIT %s
                 ) AS eligible
                 """,
-                (*filter_params, exact_filter_max_rows + 1),
+                (*count_params, exact_filter_max_rows + 1),
             )
             eligible_rows = int(cursor.fetchone()["eligible_count"])
         if eligible_rows <= exact_filter_max_rows:
             strategy = "exact_filtered"
             cursor.execute("SET enable_indexscan = off")
             try:
+                _set_statement_budget(cursor, deadline)
                 cursor.execute(
                     f"""
                     SELECT id, document, metadata,
@@ -195,6 +233,7 @@ def _optimized_query_rows(
         if use_membership:
             # OFFSET 0 keeps this as a correlated index lookup during HNSW
             # traversal instead of letting the planner replace it with a join.
+            _set_statement_budget(cursor, deadline)
             cursor.execute(
                 f"""
                 SELECT v.id, v.document, v.metadata,
@@ -223,6 +262,7 @@ def _optimized_query_rows(
         # a fixed global-nearest window.
         strategy = "hnsw_filtered"
 
+    _set_statement_budget(cursor, deadline)
     cursor.execute(
         f"""
         SELECT id, document, metadata,

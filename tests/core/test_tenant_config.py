@@ -476,6 +476,8 @@ def test_pgvector_profile_selects_pgvector_collection(
             hnsw_ef_construction=64,
             hnsw_ef_search=100,
             query_mode="legacy",
+            query_budget_ms=0,
+            typed_price_filters=False,
             use_city_membership=False,
             create=False,
         ):
@@ -487,6 +489,8 @@ def test_pgvector_profile_selects_pgvector_collection(
                 hnsw_ef_construction=hnsw_ef_construction,
                 hnsw_ef_search=hnsw_ef_search,
                 query_mode=query_mode,
+                query_budget_ms=query_budget_ms,
+                typed_price_filters=typed_price_filters,
                 use_city_membership=use_city_membership,
                 create=create,
             )
@@ -507,4 +511,6 @@ def test_pgvector_profile_selects_pgvector_collection(
     assert captured["hnsw_ef_construction"] == 48
     assert captured["hnsw_ef_search"] == 80
     assert captured["query_mode"] == "legacy"
+    assert captured["query_budget_ms"] == 0
+    assert captured["typed_price_filters"] is False
     assert captured["create"] is True

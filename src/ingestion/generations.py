@@ -111,6 +111,8 @@ def validate_and_warm_candidate(
         candidate.profile,
         create=False,
     )
+    if profile.storage.pgvector_typed_price_filters:
+        candidate_collection.analyze_typed_filters()
     source_rows = count_database_rows(
         profile.database.content_column,
         profile.database,

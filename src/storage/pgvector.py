@@ -23,6 +23,7 @@ from storage.vector_city_membership import (
 from storage.vector_filters import (
     FILTER_INDEX_KEYS,
     _filter_uses_index,
+    _has_rental_fee_range,
     _metadata_filter_sql,
     _metadata_key_literal,
     _metadata_matches_where,
@@ -30,6 +31,11 @@ from storage.vector_filters import (
     _shadow_rows,
 )
 from storage.vector_query import _legacy_query_rows, _optimized_query_rows
+from storage.vector_typed_filters import (
+    analyze_typed_filter_columns,
+    has_typed_filter_columns,
+    prepare_typed_filter_columns,
+)
 
 # These are the categorical fields accepted by the shared planner and current
 # compatibility adapters. B-tree expression indexes preserve the existing
@@ -52,6 +58,8 @@ class PgVectorCollection:
         hnsw_ef_construction: int = 64,
         hnsw_ef_search: int = 100,
         query_mode: str = "legacy",
+        query_budget_ms: int = 0,
+        typed_price_filters: bool = False,
         use_city_membership: bool = False,
         create: bool = False,
     ):
@@ -65,6 +73,11 @@ class PgVectorCollection:
         if normalized_query_mode not in {"legacy", "shadow", "optimized"}:
             raise ValueError("pgvector query_mode must be legacy, shadow, or optimized")
         self.query_mode = normalized_query_mode
+        if query_budget_ms < 0:
+            raise ValueError("pgvector query_budget_ms must be nonnegative")
+        self.query_budget_ms = query_budget_ms
+        self.typed_price_filters = typed_price_filters
+        self._typed_filter_columns_ready = False
         self.use_city_membership = use_city_membership
         self._city_membership_sql: str | None = None
         self._query_state = threading.local()
@@ -142,6 +155,8 @@ class PgVectorCollection:
             hnsw_ef_construction=self.hnsw_ef_construction,
             hnsw_ef_search=self.hnsw_ef_search,
             query_mode=self.query_mode,
+            query_budget_ms=self.query_budget_ms,
+            typed_price_filters=self.typed_price_filters,
             use_city_membership=self.use_city_membership,
             create=True,
         )
@@ -217,6 +232,10 @@ class PgVectorCollection:
                     membership_sql = city_membership_table(self.config, self.table)
                     if has_city_membership(cursor, self._qualified(), membership_sql):
                         self._city_membership_sql = membership_sql
+                if self.typed_price_filters:
+                    self._typed_filter_columns_ready = has_typed_filter_columns(
+                        cursor, self._qualified()
+                    )
 
     def initialize(self) -> None:
         index_name = f"{self.table}_embedding_hnsw"
@@ -261,6 +280,8 @@ class PgVectorCollection:
                     """
                 )
         self.ensure_filter_indexes()
+        if self.typed_price_filters:
+            self._prepare_typed_filters()
         if self.use_city_membership:
             ensure_city_membership(self.config, self.table)
             self._city_membership_sql = city_membership_table(self.config, self.table)
@@ -290,6 +311,28 @@ class PgVectorCollection:
                     )
                     created.append(index_name)
         return created
+
+    def _prepare_typed_filters(self) -> None:
+        with (
+            postgres_connection(self.config, dict_rows=True) as connection,
+            connection.transaction(),
+            connection.cursor() as cursor,
+        ):
+            cursor.execute("SET LOCAL lock_timeout = '2s'")
+            if not has_typed_filter_columns(cursor, self._qualified()):
+                prepare_typed_filter_columns(
+                    cursor, self._qualified(), self._filter_index_name
+                )
+        self._typed_filter_columns_ready = True
+
+    def analyze_typed_filters(self) -> None:
+        if not self._typed_filter_columns_ready:
+            raise RuntimeError(f"Typed filter columns are missing on {self.table}")
+        with (
+            postgres_connection(self.config) as connection,
+            connection.cursor() as cursor,
+        ):
+            analyze_typed_filter_columns(cursor, self._qualified())
 
     @staticmethod
     def _vector_literal(vector: list[float]) -> str:
@@ -571,6 +614,7 @@ class PgVectorCollection:
         where: dict[str, Any] | None,
         exact_filter_max_rows: int | None,
         post_filter_n_results: int | None,
+        deadline: float | None = None,
     ) -> tuple[list[dict[str, Any]], str, int | None]:
         return _legacy_query_rows(
             self._qualified(),
@@ -583,6 +627,7 @@ class PgVectorCollection:
             where=where,
             exact_filter_max_rows=exact_filter_max_rows,
             post_filter_n_results=post_filter_n_results,
+            deadline=deadline,
         )
 
     def _optimized_query_rows(
@@ -597,7 +642,18 @@ class PgVectorCollection:
         where: dict[str, Any] | None,
         exact_filter_max_rows: int | None,
         post_filter_n_results: int | None,
+        deadline: float | None = None,
     ) -> tuple[list[dict[str, Any]], str, int | None]:
+        probe_where_clause = None
+        probe_filter_params = None
+        if getattr(
+            self, "_typed_filter_columns_ready", False
+        ) and _has_rental_fee_range(where):
+            probe_filter, probe_filter_params = self._metadata_filter_sql(
+                where, typed_price_filters=True
+            )
+            probe_where_clause = f"WHERE {probe_filter}"
+
         def execute():
             return _optimized_query_rows(
                 self._qualified(),
@@ -611,6 +667,9 @@ class PgVectorCollection:
                 exact_filter_max_rows=exact_filter_max_rows,
                 post_filter_n_results=post_filter_n_results,
                 city_membership_sql=self._city_membership_sql,
+                deadline=deadline,
+                probe_where_clause=probe_where_clause,
+                probe_filter_params=probe_filter_params,
             )
 
         if self.query_mode != "optimized" or not filter_clause:
@@ -632,7 +691,10 @@ class PgVectorCollection:
                 pending = self._pending_filtered[key] = Future()
         if not owner:
             self._query_state.shared_query = True
-            return deepcopy(pending.result())
+            remaining = (
+                None if deadline is None else max(0, deadline - time.monotonic())
+            )
+            return deepcopy(pending.result(timeout=remaining))
         try:
             result = execute()
             pending.set_result(deepcopy(result))
@@ -660,6 +722,7 @@ class PgVectorCollection:
         all_metadatas = []
         all_distances = []
         query_started = time.perf_counter()
+        budget_ms = getattr(self, "query_budget_ms", 0)
         query_mode = getattr(self, "query_mode", "legacy")
         strategy = "hnsw"
         eligible_rows: int | None = None
@@ -674,6 +737,7 @@ class PgVectorCollection:
             with connection.cursor() as cursor:
                 cursor.execute("SET hnsw.iterative_scan = strict_order")
                 cursor.execute(f"SET hnsw.ef_search = {int(self.hnsw_ef_search)}")
+                deadline = time.monotonic() + budget_ms / 1000 if budget_ms else None
                 filter_clause, filter_params = self._metadata_filter_sql(where)
                 where_clause = f"WHERE {filter_clause}" if filter_clause else ""
                 for embedding in query_embeddings:
@@ -692,6 +756,7 @@ class PgVectorCollection:
                         "where": where,
                         "exact_filter_max_rows": exact_filter_max_rows,
                         "post_filter_n_results": post_filter_n_results,
+                        "deadline": deadline,
                     }
                     if query_mode in {"legacy", "shadow"}:
                         mode_started = time.perf_counter()

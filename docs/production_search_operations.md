@@ -149,6 +149,19 @@ fusion, authoritative type lookup, eligibility, and hydration durations. Shadow
 mode intentionally adds database work and is for bounded validation windows,
 not steady-state production traffic.
 
+The optional pgvector `query_budget_ms` covers the eligibility probe and
+ranking together. It uses the remaining time as the PostgreSQL statement
+timeout for each step. A canceled vector query uses the existing filtered BM25
+degradation path. Gainr uses a five-second vector SQL budget.
+
+`typed_price_filters` prepares generated filter columns and PostgreSQL
+indexes during candidate ingestion. The optimizer uses those columns for
+price-constrained eligibility probes and keeps the ranking SQL on the
+existing predicates. Statistics are refreshed on the candidate before
+promotion. The serving path can still read an earlier generation with its
+original schema. Enable the option after replaying capped counts and ordered
+results for both generations.
+
 Planning has three observable execution paths:
 
 - `deterministic_filter` resolves a complete objective category/filter request

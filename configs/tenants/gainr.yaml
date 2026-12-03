@@ -189,6 +189,8 @@ storage:
     table: gainr_search_vectors
     # Serve the reduced-payload SQL path after production shadow verification.
     query_mode: optimized
+    # Bound the whole vector SQL search, including both the probe and ranking.
+    query_budget_ms: 5000
     # Enable after preparing and validating the PostgreSQL lookup tables.
     city_membership: false
     # Block API readiness until the vector heap and HNSW index have been loaded
