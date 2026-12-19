@@ -104,13 +104,22 @@ activation leaves the active generation unchanged. The first migration from a
 legacy single index performs a one-time copy of the existing pgvector and BM25
 indexes before applying incremental changes.
 
-Gainr supports an optional companion PostgreSQL table for broad city-only
-vector searches. To enable it, set `storage.pgvector.city_membership` in the
-tenant profile and run `python scripts/optimize_pgvector_filters.py --company
-gainr --city-membership` in the ingestion service while its scheduled job is idle.
+Gainr enables `storage.pgvector.city_membership` for single-city searches.
+For existing generations, run the following while scheduled ingestion is idle.
+
+```bash
+docker compose run --rm --no-deps -T ingestion \
+  python scripts/optimize_pgvector_filters.py --company gainr --city-membership
+```
+
 The backfill and trigger installation run atomically for each slot. Searches
 retain the metadata-filter path until the lookup exists and the search role has
 read access. Ingestion maintains the lookup as listings and generations change.
+Reopen the collection after backfill. Check for `vector_strategy=hnsw_city_membership`
+on broad city-only searches and compare ordered IDs with the metadata path.
+Selective cities still use exact ranking. Multi-city and compound filters keep
+their original metadata predicates. To roll back, disable `city_membership` and
+recreate the API. The synchronized lookups can stay in place.
 
 If a promoted generation later proves unsuitable, call
 `POST /api/v1/<tenant>/admin/rollback-index` with `X-Admin-Key`. The API opens
@@ -191,7 +200,11 @@ testing.
 
 For a tenant configured with `prewarm_mode: buffer`, startup, the 30-minute
 warm-up, and the post-ingestion warm-up load the vector heap and HNSW index
-into PostgreSQL's fixed buffer pool before running representative queries. Do
+into PostgreSQL's fixed buffer pool. When a synchronized city lookup is available,
+the same pass warms its heap, primary key and the vector table's city expression
+index. Check `city_blocks` in startup and warm-up logs. Zero indicates that no
+city blocks were warmed. These pages can be evicted under load. The warm-up
+does not load the entire out-of-line metadata and embedding store. Do
 not change the prewarm mode, `shared_buffers`, or the container memory limit
 without comparing filtered semantic latency and peak host/cgroup memory.
 

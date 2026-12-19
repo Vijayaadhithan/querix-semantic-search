@@ -22,6 +22,7 @@ def test_pgvector_prewarm_reads_hnsw_index(monkeypatch):
                 {"relation_bytes": 1024, "blocks": 8},
                 {"relation_bytes": 512, "blocks": 4},
                 {"relation_bytes": 1024, "blocks": 8},
+                {"blocks": 3},
             ]
         )
 
@@ -62,9 +63,11 @@ def test_pgvector_prewarm_reads_hnsw_index(monkeypatch):
         schema="tenant",
     )
     collection.table = "gainr_vectors"
+    collection._city_membership_sql = None
 
     result = collection.prewarm_hnsw_index()
 
+    assert result["city_blocks"] == 0
     assert result["index"] == "tenant.gainr_vectors_embedding_hnsw"
     assert result["table"] == "tenant.gainr_vectors"
     assert result["table_blocks"] == 4
@@ -84,15 +87,24 @@ def test_pgvector_prewarm_reads_hnsw_index(monkeypatch):
         "read",
     )
 
+    collection._city_membership_sql = '"tenant"."gainr_vectors_city_membership"'
     buffered = collection.prewarm_hnsw_index(mode="buffer")
 
     assert buffered["mode"] == "buffer"
-    assert statements[-2][1] == (
+    assert buffered["city_blocks"] == 3
+    assert statements[-1][1] == (
+        "buffer",
+        collection._city_membership_sql,
+        collection._city_membership_sql,
+        '"tenant"."gainr_vectors_filter_city_id"',
+    )
+    assert "indisprimary" in statements[-1][0]
+    assert statements[-3][1] == (
         "tenant.gainr_vectors",
         "tenant.gainr_vectors",
         "buffer",
     )
-    assert statements[-1][1] == (
+    assert statements[-2][1] == (
         "tenant.gainr_vectors_embedding_hnsw",
         "tenant.gainr_vectors_embedding_hnsw",
         "buffer",
@@ -596,6 +608,7 @@ def test_pgvector_optimized_broad_filter_uses_iterative_hnsw(
         lambda *_args, **_kwargs: FakeConnection(),
     )
     collection = optimized_collection(monkeypatch)
+    collection._city_membership_sql = "membership"
 
     results = collection.query(
         query_embeddings=[[0.1, 0.2]],
@@ -695,8 +708,11 @@ def test_typed_price_probe_keeps_ranking_predicates_and_shares_sql_deadline(
 @pytest.mark.parametrize(
     "eligible,expected", [(101, "hnsw_city_membership"), (50, "exact_filtered")]
 )
-def test_city_membership_preserves_selective_city_ranking(eligible, expected):
+@pytest.mark.parametrize("city", [129, {"$in": [129]}])
+def test_city_membership_preserves_selective_city_ranking(eligible, expected, city):
     statements = []
+    where = {"city_id": city}
+    clause, params = _metadata_filter_sql(where)
 
     class Cursor:
         def execute(self, query, params=None):
@@ -713,10 +729,10 @@ def test_city_membership_preserves_selective_city_ranking(eligible, expected):
         Cursor(),
         vector_literal="[0.1,0.2]",
         n_results=80,
-        where_clause="WHERE metadata ->> 'city_id' = %s",
-        filter_clause="metadata ->> 'city_id' = %s",
-        filter_params=["129"],
-        where={"city_id": 129},
+        where_clause=f"WHERE {clause}",
+        filter_clause=clause,
+        filter_params=params,
+        where=where,
         exact_filter_max_rows=100,
         post_filter_n_results=800,
         city_membership_sql="membership",
@@ -731,7 +747,48 @@ def test_city_membership_preserves_selective_city_ranking(eligible, expected):
         assert "FROM membership AS m WHERE m.city_id = %s AND m.id = v.id" in rank_query
         assert rank_params == ("[0.1,0.2]", "129", "[0.1,0.2]", 80)
     else:
-        assert "FROM vectors WHERE metadata ->> 'city_id' = %s" in statements[2][0]
+        assert f"FROM vectors WHERE {clause}" in statements[2][0]
+
+
+def test_city_membership_keeps_multiple_cities_on_original_path():
+    where = {"city_id": {"$in": [129, 142]}}
+    clause, params = _metadata_filter_sql(where)
+    statements = []
+
+    class Cursor:
+        @property
+        def connection(self):
+            return self
+
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, query, params=None):
+            statements.append((query, params))
+
+        def fetchone(self):
+            return {"eligible_count": 101}
+
+        def fetchall(self):
+            return []
+
+    _, strategy, _ = _optimized_query_rows(
+        "vectors",
+        Cursor(),
+        vector_literal="[0.1,0.2]",
+        n_results=80,
+        where_clause=f"WHERE {clause}",
+        filter_clause=clause,
+        filter_params=params,
+        where=where,
+        exact_filter_max_rows=100,
+        post_filter_n_results=800,
+        city_membership_sql="membership",
+    )
+    assert strategy == "hnsw_filtered"
+    assert all("membership" not in sql for sql, _ in statements)
+    assert statements[-1][1][1:3] == ("129", "142")
 
 
 def test_pgvector_shadow_serves_legacy_and_records_equivalence(monkeypatch):

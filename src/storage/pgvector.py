@@ -19,6 +19,7 @@ from storage.vector_city_membership import (
     city_membership_table,
     ensure_city_membership,
     has_city_membership,
+    prewarm_city_membership,
 )
 from storage.vector_filters import (
     FILTER_INDEX_KEYS,
@@ -200,10 +201,21 @@ class PgVectorCollection:
                     (index_relation, index_relation, normalized_mode),
                 )
                 index_row = cursor.fetchone()
+                city_blocks = 0
+                if self._city_membership_sql:
+                    city_blocks = prewarm_city_membership(
+                        cursor,
+                        self._city_membership_sql,
+                        qualified_table(
+                            self.config, self._filter_index_name("city_id")
+                        ),
+                        normalized_mode,
+                    )
         return {
             "table": table_relation,
             "table_blocks": int(table_row["blocks"] or 0),
             "table_bytes": int(table_row["relation_bytes"] or 0),
+            "city_blocks": city_blocks,
             "index": index_relation,
             "mode": normalized_mode,
             "blocks": int(index_row["blocks"] or 0),

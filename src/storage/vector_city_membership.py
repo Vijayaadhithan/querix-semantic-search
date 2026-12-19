@@ -25,6 +25,30 @@ def has_city_membership(cursor, table_sql: str, membership_sql: str) -> bool:
     return bool(cursor.fetchone()["available"])
 
 
+def prewarm_city_membership(
+    cursor, membership_sql: str, city_index_sql: str, mode: str
+) -> int:
+    """Warm the lookup, its primary key and the selective-city expression index."""
+    # PostgreSQL may truncate or disambiguate generated primary key names.
+    # Look up the actual index by relation, scoped to this generation.
+    cursor.execute(
+        """
+        SELECT COALESCE(sum(pg_prewarm(rel, %s)), 0) AS blocks
+        FROM (
+            SELECT %s::regclass AS rel
+            UNION ALL
+            SELECT indexrelid::regclass FROM pg_index
+            WHERE indrelid = %s::regclass AND indisprimary AND indisvalid
+            UNION ALL
+            SELECT to_regclass(%s)
+        ) relations
+        WHERE rel IS NOT NULL
+        """,
+        (mode, membership_sql, membership_sql, city_index_sql),
+    )
+    return int(cursor.fetchone()["blocks"])
+
+
 def ensure_city_membership(config, table: str) -> None:
     table_sql = qualified_table(config, table)
     membership_sql = city_membership_table(config, table)

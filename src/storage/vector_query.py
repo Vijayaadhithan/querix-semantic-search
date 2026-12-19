@@ -171,13 +171,17 @@ def _optimized_query_rows(
         and _filter_uses_index(where)
     )
     if indexed_filter:
-        # The lookup was validated for a single city equality. Other
-        # predicates still use the original metadata filters and ranking.
+        # A singleton IN from a list-valued filter is also an equality.
+        # Never drop another constraint when switching to the lookup.
         use_membership = (
             city_membership_sql is not None
             and where is not None
             and where.keys() == {"city_id"}
-            and not isinstance(where["city_id"], dict)
+            and len(filter_params) == 1
+            and (
+                not isinstance(where["city_id"], dict)
+                or where["city_id"].keys() == {"$in"}
+            )
         )
         # On broad cities a sequential scan detoasts thousands of metadata
         # values just to choose a ranking strategy. Scope the index preference

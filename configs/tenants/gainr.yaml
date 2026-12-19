@@ -191,8 +191,9 @@ storage:
     query_mode: optimized
     # Bound the whole vector SQL search, including both the probe and ranking.
     query_budget_ms: 5000
-    # Enable after preparing and validating the PostgreSQL lookup tables.
-    city_membership: false
+    # Each generation maintains a compact (city_id, id) lookup for broad
+    # city searches. Unprepared generations keep the JSON metadata path.
+    city_membership: true
     # Block API readiness until the vector heap and HNSW index have been loaded
     # into PostgreSQL's fixed buffer pool. Broad HNSW queries otherwise pay
     # repeated buffer promotion costs after idle periods.

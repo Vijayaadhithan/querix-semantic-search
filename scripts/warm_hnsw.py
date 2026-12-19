@@ -43,6 +43,7 @@ def warm_hnsw(company_id: str, queries: list[str], candidates: int) -> None:
             f"bytes={index_warm['bytes']} "
             f"table_blocks={index_warm.get('table_blocks', 0)} "
             f"table_bytes={index_warm.get('table_bytes', 0)} "
+            f"city_blocks={index_warm.get('city_blocks', 0)} "
             f"duration_ms={index_warm['duration_ms']:.0f}",
             flush=True,
         )
