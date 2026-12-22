@@ -16,11 +16,15 @@ class RequestWindowLimiter:
         clock=time.monotonic,
         redis_cache=None,
         scope: str | None = None,
+        require_shared: bool = False,
     ):
         if requests_per_window <= 0 or window_seconds <= 0:
             raise ValueError("request budget and window must be greater than zero")
         if redis_cache is not None and not scope:
             raise ValueError("scope is required when Redis coordination is enabled")
+        if require_shared and redis_cache is None:
+            raise ValueError("a shared request budget requires Redis")
+        self.require_shared = require_shared
         self.requests_per_window = requests_per_window
         self.window_seconds = window_seconds
         self.clock = clock
@@ -38,6 +42,9 @@ class RequestWindowLimiter:
             )
             if result is not None:
                 return result
+            if self.require_shared:
+                # A fresh local counter could grant a whole extra daily quota.
+                return False, self.redis_cache.retry_cooldown_seconds
         return self._allow_memory()
 
     def _allow_memory(self) -> tuple[bool, float]:

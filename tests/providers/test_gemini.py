@@ -869,6 +869,7 @@ def test_groq_local_token_overflow_routes_directly_to_gemini(monkeypatch):
     assert content == '{"query":"camera"}'
     assert groq_provider.calls == []
     assert gemini_provider.calls == ["gemini-3.1-flash-lite"]
+    assert "groq:day" not in gemini_client.QUERY_MODEL_LIMITERS
     assert token_limiter.estimates[0] > 0
     metrics = gemini_client.last_query_model_metrics()
     assert metrics["attempts"][0]["reason"] == "local_token_limit"
@@ -1091,3 +1092,68 @@ def test_permanent_provider_error_replaces_stale_aggregate_metrics(monkeypatch):
     assert provider.last_chat_metrics["failure_reason"] == "provider_error"
     assert provider.last_chat_metrics["attempted_models"] == ["google:model-a"]
     assert provider.last_chat_metrics.get("total_tokens", 0) == 0
+
+
+def test_groq_rolling_minute_and_day_across_models(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(gemini_client, "GROQ_QUERY_RPM", 10)
+    monkeypatch.setattr(gemini_client, "GROQ_QUERY_RPD", 100)
+    monkeypatch.setattr(gemini_client, "GEMINI_QUERY_RPM", 2000)
+    monkeypatch.setattr(gemini_client, "query_model_token_limiter", lambda _: None)
+    groq, google = "groq:test", "google:test"
+    monkeypatch.setattr(gemini_client, "QUERY_EXTRACT_MODELS", (groq, google))
+    minute = query_model_limiter(groq)
+    day = gemini_client.groq_daily_limiter()
+    minute.clock = day.clock = lambda: now[0]
+    assert minute is query_model_limiter("groq:other")
+    assert day.scope != minute.scope
+    calls = []
+
+    class Provider:
+        last_chat_metrics = {}
+
+        def structured_chat(self, *_args):
+            calls.append(self)
+            return "{}"
+
+    primary, fallback = Provider(), Provider()
+    monkeypatch.setattr(gemini_client, "DEFAULT_GROQ_PROVIDER", primary)
+    monkeypatch.setattr(gemini_client, "DEFAULT_GEMINI_PROVIDER", fallback)
+
+    def plan():
+        gemini_client.structured_chat(groq, "sys", "query", {})
+        return gemini_client.last_query_model_metrics()["attempts"][0]
+
+    for _ in range(10):
+        for _ in range(10):
+            assert plan()["status"] == "success"
+        assert plan()["reason"] == "local_rate_limit"
+        now[0] += 60
+    attempt = plan()
+    assert attempt["reason"] == "local_daily_limit"
+    assert attempt["retry_after_seconds"] == 86400 - 600
+    assert calls.count(primary) == 100
+    assert calls.count(fallback) == 11
+    now[0] = 86400
+    assert plan()["status"] == "success"
+    assert calls[-1] is primary
+
+
+def test_daily_quota_uses_shared_window_even_after_worker_restart(monkeypatch):
+    class SharedBudget:
+        retry_cooldown_seconds = 30
+        count = 0
+
+        def allow_request_window(self, scope, limit, seconds):
+            assert (scope, limit, seconds) == ("query:groq:day", 100, 86400)
+            self.count += 1
+            return [(True, 0), (False, 77), None][self.count - 1]
+
+    monkeypatch.setattr(gemini_client, "GROQ_QUERY_RPD", 100)
+    monkeypatch.setattr(
+        gemini_client, "QUERY_PROVIDER_RATE_LIMIT_CACHE", SharedBudget()
+    )
+    assert gemini_client.groq_daily_limiter().allow() == (True, 0)
+    gemini_client.QUERY_MODEL_LIMITERS.clear()
+    assert gemini_client.groq_daily_limiter().allow() == (False, 77)
+    assert gemini_client.groq_daily_limiter().allow() == (False, 30)

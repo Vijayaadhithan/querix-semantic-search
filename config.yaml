@@ -11,9 +11,9 @@ query_extraction:
   models:
     - groq:openai/gpt-oss-20b
     - google:gemini-3.1-flash-lite
-  # Groq's free GPT-OSS 20B budget is 30 RPM and 8K TPM. Redis coordinates
-  # both limits across API workers; overflow skips directly to Gemini.
-  groq_requests_per_minute: 30
+  # Shared rolling limits across planner workers. Overflow goes to Gemini.
+  groq_requests_per_minute: 10
+  groq_requests_per_day: 100
   groq_tokens_per_minute: 8000
   gemini_requests_per_minute: 2000
   temperature: 0

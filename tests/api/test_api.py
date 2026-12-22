@@ -1486,7 +1486,10 @@ def test_search_analytics_records_route_provider_calls_and_user_context():
     ]
 
 
-def test_search_analytics_does_not_count_locally_skipped_provider_calls():
+@pytest.mark.parametrize(
+    "reason", ["local_rate_limit", "local_daily_limit", "local_token_limit"]
+)
+def test_search_analytics_does_not_count_locally_skipped_provider_calls(reason):
     analytics = CaptureAnalyticsStore()
     service = ProductSearchService(
         FakeEngine(),
@@ -1500,7 +1503,7 @@ def test_search_analytics_does_not_count_locally_skipped_provider_calls():
                 {
                     "model": "groq:openai/gpt-oss-20b",
                     "status": "fallback",
-                    "reason": "local_rate_limit",
+                    "reason": reason,
                 },
                 {
                     "model": "gemini-3.1-flash-lite",

@@ -45,7 +45,15 @@ def search_api_usage_events(
                 operation="query_planning",
                 status=str(attempt.get("status") or "success"),
                 api_calls=(
-                    0 if reason in {"missing_api_key", "local_rate_limit"} else 1
+                    0
+                    if reason
+                    in {
+                        "missing_api_key",
+                        "local_rate_limit",
+                        "local_daily_limit",
+                        "local_token_limit",
+                    }
+                    else 1
                 ),
                 input_tokens=int(attempt.get("input_tokens", 0) or 0),
                 output_tokens=int(attempt.get("output_tokens", 0) or 0),

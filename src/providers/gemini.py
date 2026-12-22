@@ -7,6 +7,7 @@ import time
 from core.request_limit import RequestWindowLimiter, TokenBudgetLimiter
 from core.settings import (
     GEMINI_QUERY_RPM,
+    GROQ_QUERY_RPD,
     GROQ_QUERY_RPM,
     GROQ_QUERY_TPM,
     QUERY_EXTRACT_MAX_OUTPUT_TOKENS,
@@ -113,6 +114,21 @@ def query_model_limiter(model: str) -> RequestWindowLimiter | None:
                 scope=f"query:{provider}",
             )
             QUERY_MODEL_LIMITERS[provider] = limiter
+        return limiter
+
+
+def groq_daily_limiter() -> RequestWindowLimiter:
+    with QUERY_MODEL_LIMITERS_LOCK:
+        limiter = QUERY_MODEL_LIMITERS.get("groq:day")
+        if limiter is None:
+            limiter = RequestWindowLimiter(
+                GROQ_QUERY_RPD,
+                window_seconds=86400,
+                redis_cache=QUERY_PROVIDER_RATE_LIMIT_CACHE,
+                scope="query:groq:day",
+                require_shared=QUERY_PROVIDER_RATE_LIMIT_CACHE is not None,
+            )
+            QUERY_MODEL_LIMITERS["groq:day"] = limiter
         return limiter
 
 
@@ -230,79 +246,59 @@ def structured_chat(
                 publish_metrics(attempt_metrics, failure_reason=last_error.reason)
                 break
 
+            estimated_groq_tokens = None
+            reason = None
+            retry_after = 0.0
             limiter = query_model_limiter(candidate_model)
-            if limiter is not None:
+            if provider_name == "groq" and not getattr(provider, "api_key", True):
+                reason = "missing_api_key"
+            elif limiter is not None:
                 allowed, retry_after = limiter.allow()
                 if not allowed:
-                    last_error = QueryModelUnavailableError(
-                        candidate_model,
-                        provider=provider_name,
-                        reason="local_rate_limit",
+                    reason = "local_rate_limit"
+            if reason is None and provider_name == "groq":
+                token_limiter = query_model_token_limiter(candidate_model)
+                if token_limiter is not None:
+                    estimated_groq_tokens = estimate_groq_request_tokens(
+                        system_prompt, user_prompt, schema
                     )
-                    attempt_metrics = {
-                        "load_ms": 0.0,
-                        "total_ms": 0.0,
-                        "model": candidate_model,
-                        "provider": provider_name,
-                        "status": "fallback",
-                        "reason": last_error.reason,
-                        "retry_after_seconds": retry_after,
-                    }
-                    attempts.append(attempt_metrics)
-                    publish_metrics(
-                        attempt_metrics,
-                        failure_reason=last_error.reason,
-                    )
-                    LOGGER.info(
-                        "step=query_model status=fallback model=%s reason=%s "
-                        "retry_after=%.1fs next_model=%s",
-                        candidate_model,
-                        last_error.reason,
-                        retry_after,
-                        models[position] if position < len(models) else "none",
-                    )
-                    continue
-            estimated_groq_tokens = None
-            token_limiter = query_model_token_limiter(candidate_model)
-            if token_limiter is not None:
-                estimated_groq_tokens = estimate_groq_request_tokens(
-                    system_prompt,
-                    user_prompt,
-                    schema,
+                    allowed, retry_after = token_limiter.allow(estimated_groq_tokens)
+                    if not allowed:
+                        reason = "local_token_limit"
+                # Only reserve a daily slot for an actual upstream attempt.
+                if reason is None:
+                    allowed, retry_after = groq_daily_limiter().allow()
+                    if not allowed:
+                        reason = "local_daily_limit"
+            if reason is not None:
+                last_error = QueryModelUnavailableError(
+                    candidate_model, provider=provider_name, reason=reason
                 )
-                allowed, retry_after = token_limiter.allow(estimated_groq_tokens)
-                if not allowed:
-                    last_error = QueryModelUnavailableError(
-                        candidate_model,
-                        provider=provider_name,
-                        reason="local_token_limit",
+                attempt_metrics = {
+                    "load_ms": 0.0,
+                    "total_ms": 0.0,
+                    "model": candidate_model,
+                    "provider": provider_name,
+                    "status": "fallback",
+                    "reason": reason,
+                    "retry_after_seconds": retry_after,
+                }
+                if estimated_groq_tokens is not None:
+                    attempt_metrics.update(
+                        estimated_tokens=estimated_groq_tokens,
+                        token_budget_per_minute=GROQ_QUERY_TPM,
                     )
-                    attempt_metrics = {
-                        "load_ms": 0.0,
-                        "total_ms": 0.0,
-                        "model": candidate_model,
-                        "provider": provider_name,
-                        "status": "fallback",
-                        "reason": last_error.reason,
-                        "estimated_tokens": estimated_groq_tokens,
-                        "token_budget_per_minute": GROQ_QUERY_TPM,
-                        "retry_after_seconds": retry_after,
-                    }
-                    attempts.append(attempt_metrics)
-                    publish_metrics(
-                        attempt_metrics,
-                        failure_reason=last_error.reason,
-                    )
-                    LOGGER.info(
-                        "step=query_model status=fallback model=%s reason=%s "
-                        "estimated_tokens=%d retry_after=%.1fs next_model=%s",
-                        candidate_model,
-                        last_error.reason,
-                        estimated_groq_tokens,
-                        retry_after,
-                        models[position] if position < len(models) else "none",
-                    )
-                    continue
+                attempts.append(attempt_metrics)
+                publish_metrics(attempt_metrics, failure_reason=reason)
+                LOGGER.info(
+                    "step=query_model status=fallback model=%s reason=%s "
+                    "retry_after=%.1fs next_model=%s",
+                    candidate_model,
+                    reason,
+                    retry_after,
+                    models[position] if position < len(models) else "none",
+                )
+                continue
             try:
                 content = provider.structured_chat(
                     provider_model,
