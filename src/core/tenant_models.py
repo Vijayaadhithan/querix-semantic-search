@@ -52,6 +52,7 @@ class TenantStorageConfig:
     pgvector_query_budget_ms: int = 0
     pgvector_typed_price_filters: bool = False
     pgvector_city_membership: bool = False
+    pgvector_city_inline_max_rows: int = 0
     pgvector_prewarm_on_startup: bool = False
     pgvector_prewarm_mode: str = "read"
 

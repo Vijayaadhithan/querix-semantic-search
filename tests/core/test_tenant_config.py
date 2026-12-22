@@ -479,6 +479,7 @@ def test_pgvector_profile_selects_pgvector_collection(
             query_budget_ms=0,
             typed_price_filters=False,
             use_city_membership=False,
+            city_inline_max_rows=0,
             create=False,
         ):
             captured.update(
@@ -492,6 +493,7 @@ def test_pgvector_profile_selects_pgvector_collection(
                 query_budget_ms=query_budget_ms,
                 typed_price_filters=typed_price_filters,
                 use_city_membership=use_city_membership,
+                city_inline_max_rows=city_inline_max_rows,
                 create=create,
             )
 
@@ -513,4 +515,5 @@ def test_pgvector_profile_selects_pgvector_collection(
     assert captured["query_mode"] == "legacy"
     assert captured["query_budget_ms"] == 0
     assert captured["typed_price_filters"] is False
+    assert captured["city_inline_max_rows"] == 0
     assert captured["create"] is True

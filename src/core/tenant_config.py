@@ -24,6 +24,7 @@ from core.tenant_models import (
     validate_tenant_id,
 )
 from storage.index_layout import (
+    city_embeddings_table_name,
     city_membership_table_name,
     index_manifest_path,
     shadow_bm25_path,
@@ -135,6 +136,13 @@ def validate_tenant_isolation(profiles: Iterable[TenantProfile]) -> None:
                     (*vector_prefix, city_membership_table_name(table)),
                     profile.company_id,
                     "city membership",
+                )
+
+            if profile.storage.pgvector_city_inline_max_rows:
+                claim_table(
+                    (*vector_prefix, city_embeddings_table_name(table)),
+                    profile.company_id,
+                    "city embeddings",
                 )
 
         base = profile.storage.bm25_path

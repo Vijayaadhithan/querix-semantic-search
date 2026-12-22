@@ -21,6 +21,14 @@ def city_membership_table_name(table: str) -> str:
     return name
 
 
+def city_embeddings_table_name(table: str) -> str:
+    name = f"{table}_city_embeddings"
+    if len(name.encode()) > 63:
+        digest = hashlib.sha256(name.encode()).hexdigest()
+        return f"vector_city_embeddings_{digest[:32]}"
+    return name
+
+
 def shadow_bm25_path(base: Path) -> Path:
     return base.parent / "generations" / "b" / base.name
 

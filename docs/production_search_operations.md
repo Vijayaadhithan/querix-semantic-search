@@ -112,14 +112,22 @@ docker compose run --rm --no-deps -T ingestion \
   python scripts/optimize_pgvector_filters.py --company gainr --city-membership
 ```
 
-The backfill and trigger installation run atomically for each slot. Searches
-retain the metadata-filter path until the lookup exists and the search role has
-read access. Ingestion maintains the lookup as listings and generations change.
-Reopen the collection after backfill. Check for `vector_strategy=hnsw_city_membership`
-on broad city-only searches and compare ordered IDs with the metadata path.
-Selective cities still use exact ranking. Multi-city and compound filters keep
-their original metadata predicates. To roll back, disable `city_membership` and
-recreate the API. The synchronized lookups can stay in place.
+The command builds synchronized lookup tables in each slot. Each backfill
+and its trigger installation commit together. Reads can continue while the
+source is locked against writes. With `city_inline_max_rows: 30000`, Gainr
+also stores uncompressed inline vectors grouped by city. Allow roughly 0.7 GiB
+of additional disk per 175,000-row slot at 768 dimensions, plus build space.
+Startup and periodic prewarming include the active projection. Check shared
+buffer capacity when changing the catalog size or dimensions.
+
+Reopen the collection after backfill. Single-city searches up to the cap use
+`vector_strategy=exact_city_inline`. Compare their IDs and distances against
+exact cosine ranking with ID as the tie breaker. They can differ from the old
+approximate HNSW results. Larger cities retain `hnsw_city_membership`. Multi-city
+and compound filters keep their original predicates. If the projection or
+sync triggers are missing when opening a generation, search retains the old
+path. Set `city_inline_max_rows: 0` and recreate the API to revert just the
+inline ranking. The synchronized lookups can stay in place.
 
 If a promoted generation later proves unsuitable, call
 `POST /api/v1/<tenant>/admin/rollback-index` with `X-Admin-Key`. The API opens

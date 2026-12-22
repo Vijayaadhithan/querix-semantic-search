@@ -158,6 +158,8 @@ def _optimized_query_rows(
     exact_filter_max_rows: int | None,
     post_filter_n_results: int | None,
     city_membership_sql: str | None = None,
+    city_embeddings_sql: str | None = None,
+    city_inline_max_rows: int = 0,
     deadline: float | None = None,
     probe_where_clause: str | None = None,
     probe_filter_params: list[Any] | None = None,
@@ -187,6 +189,14 @@ def _optimized_query_rows(
         # values just to choose a ranking strategy. Scope the index preference
         # to this probe on the query's dedicated autocommit connection.
         city_probe = not use_membership and _has_city_filter(where)
+        inline_city = (
+            use_membership and city_embeddings_sql and city_inline_max_rows > 0
+        )
+        probe_limit = (
+            max(exact_filter_max_rows, city_inline_max_rows)
+            if inline_city
+            else exact_filter_max_rows
+        )
         count_table = city_membership_sql if use_membership else table_sql
         count_where = (
             "WHERE city_id = %s"
@@ -212,9 +222,30 @@ def _optimized_query_rows(
                     LIMIT %s
                 ) AS eligible
                 """,
-                (*count_params, exact_filter_max_rows + 1),
+                (*count_params, probe_limit + 1),
             )
             eligible_rows = int(cursor.fetchone()["eligible_count"])
+        if inline_city and eligible_rows <= city_inline_max_rows:
+            # Rank inline vectors first. Only the winning IDs need documents
+            # and JSON metadata. Keep the original city predicate on winners.
+            _set_statement_budget(cursor, deadline)
+            cursor.execute(
+                f"""
+                WITH ranked AS MATERIALIZED (
+                    SELECT id, embedding <=> %s::vector AS distance
+                    FROM {city_embeddings_sql}
+                    WHERE city_id = %s
+                    ORDER BY distance, id
+                    LIMIT %s
+                )
+                SELECT v.id, v.document, v.metadata, r.distance
+                FROM ranked AS r JOIN {table_sql} AS v ON v.id = r.id
+                WHERE v.metadata ->> 'city_id' = %s
+                ORDER BY r.distance, r.id
+                """,
+                (vector_literal, filter_params[0], n_results, filter_params[0]),
+            )
+            return cursor.fetchall(), "exact_city_inline", eligible_rows
         if eligible_rows <= exact_filter_max_rows:
             strategy = "exact_filtered"
             cursor.execute("SET enable_indexscan = off")

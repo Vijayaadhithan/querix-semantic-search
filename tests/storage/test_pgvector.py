@@ -750,8 +750,15 @@ def test_city_membership_preserves_selective_city_ranking(eligible, expected, ci
         assert f"FROM vectors WHERE {clause}" in statements[2][0]
 
 
-def test_city_membership_keeps_multiple_cities_on_original_path():
-    where = {"city_id": {"$in": [129, 142]}}
+@pytest.mark.parametrize(
+    "where",
+    [
+        {"city_id": {"$in": [129, 142]}},
+        {"$and": [{"city_id": "129"}, {"user_gender": "2"}]},
+        {"city_id": "129", "rental_fee": {"$lte": 500}},
+    ],
+)
+def test_city_membership_keeps_compound_filters_on_original_path(where):
     clause, params = _metadata_filter_sql(where)
     statements = []
 
@@ -785,10 +792,13 @@ def test_city_membership_keeps_multiple_cities_on_original_path():
         exact_filter_max_rows=100,
         post_filter_n_results=800,
         city_membership_sql="membership",
+        city_embeddings_sql="city_vectors",
+        city_inline_max_rows=30000,
     )
     assert strategy == "hnsw_filtered"
     assert all("membership" not in sql for sql, _ in statements)
-    assert statements[-1][1][1:3] == ("129", "142")
+    assert all("city_vectors" not in sql for sql, _ in statements)
+    assert statements[-1][1][1:-2] == tuple(params)
 
 
 def test_pgvector_shadow_serves_legacy_and_records_equivalence(monkeypatch):
@@ -1106,3 +1116,55 @@ def test_pgvector_source_migration_keeps_existing_target_rows(monkeypatch):
     assert updated_metadata["source_database"] == "production"
     assert state["commits"] == 1
     assert state["rollbacks"] == 1
+
+
+@pytest.mark.parametrize(
+    "city,eligible,expected",
+    [
+        (129, 0, "exact_city_inline"),
+        ({"$in": [129]}, 30000, "exact_city_inline"),
+        (129, 30001, "hnsw_city_membership"),
+    ],
+)
+def test_inline_city_ranks_before_loading_documents(city, eligible, expected):
+    statements = []
+
+    class Cursor:
+        def execute(self, query, params=None):
+            statements.append((" ".join(query.split()), params))
+
+        def fetchone(self):
+            return {"eligible_count": eligible}
+
+        def fetchall(self):
+            return [{"id": "winner"}] if eligible else []
+
+    where = {"city_id": city}
+    clause, params = _metadata_filter_sql(where)
+    rows, strategy, count = _optimized_query_rows(
+        "vectors",
+        Cursor(),
+        vector_literal="[1,2]",
+        n_results=80,
+        where_clause=f"WHERE {clause}",
+        filter_clause=clause,
+        filter_params=params,
+        where=where,
+        exact_filter_max_rows=10000,
+        post_filter_n_results=None,
+        city_membership_sql="membership",
+        city_embeddings_sql="city_vectors",
+        city_inline_max_rows=30000,
+    )
+    assert (strategy, count) == (expected, eligible)
+    assert bool(rows) == bool(eligible)
+    assert statements[0][1] == ("129", 30001)
+    sql, params = statements[1]
+    if strategy == "exact_city_inline":
+        assert "FROM city_vectors WHERE city_id = %s" in sql
+        assert sql.index("LIMIT %s") < sql.index("JOIN vectors")
+        assert "v.metadata ->> 'city_id' = %s" in sql
+        assert params == ("[1,2]", "129", 80, "129")
+    else:
+        assert "FROM membership AS m" in sql
+        assert "city_vectors" not in sql

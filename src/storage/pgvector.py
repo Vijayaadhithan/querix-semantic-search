@@ -15,6 +15,11 @@ from storage.postgres import (
     qualified_table,
     quote_postgres_identifier,
 )
+from storage.vector_city_embeddings import (
+    city_embeddings_table,
+    ensure_city_embeddings,
+    has_city_embeddings,
+)
 from storage.vector_city_membership import (
     city_membership_table,
     ensure_city_membership,
@@ -62,6 +67,7 @@ class PgVectorCollection:
         query_budget_ms: int = 0,
         typed_price_filters: bool = False,
         use_city_membership: bool = False,
+        city_inline_max_rows: int = 0,
         create: bool = False,
     ):
         self.config = config
@@ -80,6 +86,8 @@ class PgVectorCollection:
         self.typed_price_filters = typed_price_filters
         self._typed_filter_columns_ready = False
         self.use_city_membership = use_city_membership
+        self.city_inline_max_rows = city_inline_max_rows
+        self._city_embeddings_sql: str | None = None
         self._city_membership_sql: str | None = None
         self._query_state = threading.local()
         self._pending_lock = threading.Lock()
@@ -113,7 +121,12 @@ class PgVectorCollection:
             connection.cursor() as cursor,
         ):
             has_membership = has_city_membership(cursor, table_sql, membership_sql)
+            projection = city_embeddings_table(config, table)
+            has_projection = has_city_embeddings(cursor, table_sql, projection)
             cursor.execute(f"DROP TABLE IF EXISTS {table_sql}")
+            if has_projection:
+                cursor.execute(f"DROP TABLE {projection}")
+                cursor.execute(f"DROP FUNCTION {projection}()")
             if has_membership:
                 cursor.execute(f"DROP TABLE {membership_sql}")
                 cursor.execute(f"DROP FUNCTION {membership_sql}()")
@@ -159,6 +172,7 @@ class PgVectorCollection:
             query_budget_ms=self.query_budget_ms,
             typed_price_filters=self.typed_price_filters,
             use_city_membership=self.use_city_membership,
+            city_inline_max_rows=self.city_inline_max_rows,
             create=True,
         )
         with postgres_connection(self.config) as connection:
@@ -202,8 +216,14 @@ class PgVectorCollection:
                 )
                 index_row = cursor.fetchone()
                 city_blocks = 0
+                if projection := getattr(self, "_city_embeddings_sql", None):
+                    cursor.execute(
+                        "SELECT pg_prewarm(%s::regclass, %s) AS blocks",
+                        (projection, normalized_mode),
+                    )
+                    city_blocks += int(cursor.fetchone()["blocks"] or 0)
                 if self._city_membership_sql:
-                    city_blocks = prewarm_city_membership(
+                    city_blocks += prewarm_city_membership(
                         cursor,
                         self._city_membership_sql,
                         qualified_table(
@@ -244,6 +264,12 @@ class PgVectorCollection:
                     membership_sql = city_membership_table(self.config, self.table)
                     if has_city_membership(cursor, self._qualified(), membership_sql):
                         self._city_membership_sql = membership_sql
+                        if self.city_inline_max_rows:
+                            projection = city_embeddings_table(self.config, self.table)
+                            if has_city_embeddings(
+                                cursor, self._qualified(), projection
+                            ):
+                                self._city_embeddings_sql = projection
                 if self.typed_price_filters:
                     self._typed_filter_columns_ready = has_typed_filter_columns(
                         cursor, self._qualified()
@@ -297,6 +323,11 @@ class PgVectorCollection:
         if self.use_city_membership:
             ensure_city_membership(self.config, self.table)
             self._city_membership_sql = city_membership_table(self.config, self.table)
+            if self.city_inline_max_rows:
+                ensure_city_embeddings(self.config, self.table, self.dimensions)
+                self._city_embeddings_sql = city_embeddings_table(
+                    self.config, self.table
+                )
 
     _metadata_key_literal = staticmethod(_metadata_key_literal)
 
@@ -679,6 +710,8 @@ class PgVectorCollection:
                 exact_filter_max_rows=exact_filter_max_rows,
                 post_filter_n_results=post_filter_n_results,
                 city_membership_sql=self._city_membership_sql,
+                city_embeddings_sql=getattr(self, "_city_embeddings_sql", None),
+                city_inline_max_rows=getattr(self, "city_inline_max_rows", 0),
                 deadline=deadline,
                 probe_where_clause=probe_where_clause,
                 probe_filter_params=probe_filter_params,
@@ -828,7 +861,15 @@ class PgVectorCollection:
             "eligible_rows_capped": bool(
                 eligible_rows is not None
                 and exact_filter_max_rows is not None
-                and eligible_rows == exact_filter_max_rows + 1
+                and strategy != "exact_city_inline"
+                and eligible_rows
+                == 1
+                + (
+                    max(exact_filter_max_rows, self.city_inline_max_rows)
+                    if strategy == "hnsw_city_membership"
+                    and getattr(self, "_city_embeddings_sql", None)
+                    else exact_filter_max_rows
+                )
             ),
             "query_mode": query_mode,
             "shared_query": self._query_state.shared_query,

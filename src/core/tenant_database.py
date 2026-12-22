@@ -274,6 +274,15 @@ def load_storage_config(
         raise ValueError(
             f"Tenant {company_id!r} pgvector database and user must be configured."
         )
+    inline_rows = int(pgvector.get("city_inline_max_rows", 0))
+    if inline_rows < 0 or (
+        inline_rows
+        and (not pgvector.get("city_membership") or vector_dimensions > 1536)
+    ):
+        raise ValueError(
+            "city_inline_max_rows must be nonnegative and requires "
+            "city_membership and at most 1536 vector dimensions when enabled"
+        )
     storage_config = TenantStorageConfig(
         bm25_path=_path(
             storage.get(
@@ -291,6 +300,7 @@ def load_storage_config(
         pgvector_query_mode=pgvector_query_mode,
         pgvector_query_budget_ms=pgvector_query_budget_ms,
         pgvector_typed_price_filters=bool(pgvector.get("typed_price_filters", False)),
+        pgvector_city_inline_max_rows=inline_rows,
         pgvector_city_membership=bool(pgvector.get("city_membership", False)),
         pgvector_prewarm_on_startup=pgvector_prewarm_on_startup,
         pgvector_prewarm_mode=pgvector_prewarm_mode,

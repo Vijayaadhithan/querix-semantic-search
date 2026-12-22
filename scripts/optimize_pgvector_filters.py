@@ -10,6 +10,7 @@ from core.tenant_config import discover_tenant_profiles
 from storage.index_generations import profile_for_slot
 from storage.pgvector import PgVectorCollection
 from storage.vector import get_tenant_vector_collection
+from storage.vector_city_embeddings import ensure_city_embeddings
 from storage.vector_city_membership import ensure_city_membership
 
 
@@ -47,6 +48,8 @@ def main() -> None:
             table = storage.pgvector_table
             if PgVectorCollection.table_exists(config, table):
                 ensure_city_membership(config, table)
+                if storage.pgvector_city_inline_max_rows:
+                    ensure_city_embeddings(config, table, storage.vector_dimensions)
                 print(f"Company {profile.company_id}: prepared city lookup on {table}")
         return
 
