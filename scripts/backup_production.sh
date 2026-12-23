@@ -83,6 +83,10 @@ done < <(
 )
 
 tar -C "$sqlite_root" -czf "$work_dir/storage-sqlite.tar.gz" storage
+# Compare the archive with the staged snapshots before publishing it as
+# the only SQLite copy. Any mismatch leaves the previous backup in place.
+tar --compare --gzip --file="$work_dir/storage-sqlite.tar.gz" --directory="$sqlite_root"
+rm -rf -- "$sqlite_root"
 (
   cd "$work_dir"
   sha256sum pgvector.dump storage-sqlite.tar.gz > SHA256SUMS

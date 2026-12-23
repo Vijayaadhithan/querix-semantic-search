@@ -166,8 +166,11 @@ COMPANY_ID=acme ./scripts/audit_production_host.sh
 Install the daily verified backup timer once on the production host. It runs at
 approximately 02:00 IST, before the 03:00 ingestion timer. It maintains one
 rolling backup at `/root/backups/semantic-search/current`, validates the
-custom-format pgvector dump, uses SQLite's online backup API, and writes
-checksums before replacing the prior backup. The prior backup remains available
+custom-format pgvector dump, and uses SQLite's online backup API. The job
+compares `storage-sqlite.tar.gz` against the staged files before removing
+the uncompressed copies and writing checksums. For recovery, verify the
+checksums in `current` and unpack the archive into an empty staging directory
+to recover the `storage/` tree. The prior backup remains available
 if creating or validating the new backup fails.
 
 ```bash
