@@ -7,9 +7,9 @@ from typing import Any
 
 
 class DashboardActivityCache:
-    """Cache summaries while allowing only one decoded snapshot per API process.
+    """Cache summaries and serialize uncached aggregations per API process.
 
-    Concurrent cache misses must not each allocate a snapshot's query records.
+    Exact latency percentiles can still require large arrays of timing values.
     Recheck the cache after waiting so identical requests share the completed
     summary. A separate cache lock keeps existing hits available during a build.
     """

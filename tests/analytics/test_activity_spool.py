@@ -129,3 +129,143 @@ def test_spool_cleanup_when_source_read_raises(tmp_path, monkeypatch):
         SnapshotActivityRecords(store, "gainr", version, internal=False)
     assert directories
     assert not any((tmp_path / name).exists() for name in directories)
+
+
+@pytest.mark.parametrize("internal", [True, False])
+def test_indexed_selection_matches_reference_for_all_filters(tmp_path, internal):
+    from analytics_service.activity_index import build_activity_index
+    from analytics_service.prepared_views import dashboard_records
+    from verticals.marketplace.analytics.dashboard_filters import (
+        available_dashboard_filters,
+    )
+
+    store, version = _store(tmp_path)
+    records = list(store.dashboard_activity_records("gainr", internal=internal))
+    records[0]["created_at"] = "2026-10-07T14:30:00+05:30"
+    records[1]["created_at"] = "2026-10-07T08:59:59.999999Z"
+    records[2]["created_at"] = None
+    records[3]["request_kind"] = None
+    records[3]["categories"] = [" Straße "]
+    records[4]["filters"]["city_id"] = "bad"
+    if internal:
+        records[3]["attempts"].append({"provider": "other", "operation": "planning"})
+        records[4]["performance"]["execution_path"] = "direct_semantic"
+    available = available_dashboard_filters(records, internal=internal)
+    build_activity_index(
+        store, "gainr", version, internal=internal, records=records, available=available
+    )
+    anchor = datetime(2026, 10, 8, 9, tzinfo=UTC)
+    with dashboard_records(store, "gainr", version, internal=internal) as indexed:
+        for query in (
+            {},
+            {"period": "24h"},
+            {"period": "90d", "execution_path": "semantic"},
+            {
+                "period": "24h",
+                "request_scope": "text_search",
+                "execution_path": "semantic",
+            },
+            {
+                "period": "custom",
+                "created_from": datetime(2026, 10, 7, 14, 30),
+                "created_to": anchor,
+            },
+            {"request_scope": "browse"},
+            {"execution_path": " Direct_Semantic "},
+            {"provider": "other", "operation": "reranking"},
+            {"provider": "other", "operation": "planning"},
+            {"category": "STRASSE"},
+            {"city": " Chennai ", "category": "camera"},
+            {
+                "language": "tamil",
+                "ad_type": "offer",
+                "city_id": 456,
+                "outcome": "zero_result",
+            },
+            {"city_id": 0},
+            {"provider": "test"},
+            {"operation": "planning"},
+            {"city": "' OR 1=1 --"},
+        ):
+            kwargs = {
+                "internal": internal,
+                "filters": DashboardFilters(**query),
+                "now": anchor,
+                "timezone_name": "Asia/Kolkata",
+            }
+            assert build_dashboard_overview(
+                indexed, **kwargs
+            ) == build_dashboard_overview(records, **kwargs), query
+
+
+def test_pinned_reader_survives_refresh_and_old_index_is_deleted(tmp_path):
+    from analytics_service.activity_index import build_activity_index
+    from analytics_service.prepared_views import SnapshotChanged, dashboard_records
+
+    store, version = _store(tmp_path)
+    records = store.dashboard_activity_records("gainr", internal=True)
+    build_activity_index(
+        store, "gainr", version, internal=True, records=records, available={}
+    )
+    with dashboard_records(store, "gainr", version, internal=True) as indexed:
+        assert tuple(indexed) == records
+        store.publish(
+            run_id=store.begin_refresh("gainr"),
+            company_id="gainr",
+            generated_at="2026-10-08T12:00:00+00:00",
+            source_watermark=None,
+            source_rows={},
+            company_dashboard={},
+            internal_dashboard={},
+            query_records=[],
+        )
+        assert tuple(indexed) == records
+    with (
+        pytest.raises(SnapshotChanged),
+        dashboard_records(store, "gainr", version, internal=True),
+    ):
+        pytest.fail("stale reader")
+    with store._connection() as connection:
+        assert (
+            connection.execute("SELECT count(*) FROM analytics_activity").fetchone()[0]
+            == 0
+        )
+
+
+def test_semantic_combinations_served_without_scanning(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from analytics_service.dashboard import AnalyticsDashboardService
+    from analytics_service.prepared_views import prepare_snapshot_views
+    from verticals.marketplace.analytics.adapter import MarketplaceAnalyticsAdapter
+
+    store, version = _store(tmp_path)
+    company = SimpleNamespace(company_id="gainr", timezone="Asia/Kolkata")
+    adapter = MarketplaceAnalyticsAdapter(company_id="gainr")
+    prepare_snapshot_views(
+        store,
+        version,
+        company=company,
+        adapter=adapter,
+        generated_at="2026-10-08T09:00:00+00:00",
+    )
+    service = AnalyticsDashboardService(store, {"gainr": adapter})
+    monkeypatch.setattr(
+        service,
+        "cached_dashboard_activity",
+        lambda *a, **kw: pytest.fail("expected a prepared view"),
+    )
+    for period, scope in (
+        ("24h", "all"),
+        ("24h", "text_search"),
+        ("90d", "text_search"),
+    ):
+        result = service.get_dashboard(
+            company,
+            internal=True,
+            filters=DashboardFilters(
+                execution_path="semantic", period=period, request_scope=scope
+            ),
+        )
+        assert result["filtering"]["matched_records"] == (64 if scope == "all" else 32)
+        assert result["filtering"]["total_records"] == 64

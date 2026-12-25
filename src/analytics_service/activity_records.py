@@ -1,6 +1,7 @@
 """Compact audience-specific records used by dashboard calculations."""
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -88,3 +89,38 @@ def dashboard_activity_record(
         "evidence_complete": diagnostics.get("evidence_complete"),
     }
     return record
+
+
+def record_datetime(record: dict[str, Any]) -> datetime | None:
+    raw = str(record.get("created_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def record_categories(record: dict[str, Any]) -> set[str]:
+    categories = {
+        str(value).strip()
+        for value in record.get("categories") or []
+        if str(value).strip()
+    }
+    applied = dict(record.get("filters") or {})
+    for name in ("main_category", "subcategory"):
+        value = str(applied.get(name) or "").strip()
+        if value:
+            categories.add(value)
+    return categories
+
+
+def record_request_kind(record: dict[str, Any]) -> str:
+    request_kind = str(record.get("request_kind") or "").strip().casefold()
+    if request_kind:
+        return request_kind
+    has_text = bool(str(record.get("normalized_query") or "").strip())
+    return "text_search" if has_text else "catalogue_browse"

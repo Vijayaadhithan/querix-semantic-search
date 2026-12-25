@@ -240,7 +240,7 @@ class MarketplaceAnalyticsAdapter(PassthroughCompanyAnalyticsAdapter):
 
     def dashboard_overview(
         self,
-        records: list[dict[str, Any]],
+        records: Iterable[dict[str, Any]],
         *,
         internal: bool,
         filters: DashboardFilters,

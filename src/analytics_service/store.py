@@ -320,6 +320,11 @@ class AnalyticsSnapshotStore:
                         (company_id, previous["active_version"]),
                     )
                     connection.execute(
+                        "DELETE FROM analytics_activity "
+                        "WHERE company_id = ? AND snapshot_version = ?",
+                        (company_id, previous["active_version"]),
+                    )
+                    connection.execute(
                         "DELETE FROM analytics_prepared_views "
                         "WHERE company_id = ? AND snapshot_version = ?",
                         (company_id, previous["active_version"]),
@@ -332,6 +337,11 @@ class AnalyticsSnapshotStore:
                 with connection:
                     connection.execute(
                         "DELETE FROM analytics_query_records "
+                        "WHERE company_id = ? AND snapshot_version = ?",
+                        (company_id, version),
+                    )
+                    connection.execute(
+                        "DELETE FROM analytics_activity "
                         "WHERE company_id = ? AND snapshot_version = ?",
                         (company_id, version),
                     )

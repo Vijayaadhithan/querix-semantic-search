@@ -11,7 +11,7 @@ from .adapters import CompanyAnalyticsAdapter
 from .config import CompanyAnalyticsConfig
 from .dashboard_cache import DashboardActivityCache
 from .filters import DashboardFilters
-from .prepared_views import activity_view_key
+from .prepared_views import SnapshotChanged, activity_view_key, dashboard_records
 from .store import AnalyticsSnapshotStore
 
 
@@ -28,26 +28,27 @@ class AnalyticsDashboardService:
     def cached_dashboard_activity(
         self,
         company_id: str,
-        generated_at: str,
+        version: str,
         internal: bool,
         filters: DashboardFilters,
         timezone_name: str,
         time_bucket: datetime | None,
     ) -> dict[str, Any]:
+        def build():
+            with dashboard_records(
+                self.store, company_id, version, internal=internal
+            ) as records:
+                return self.adapters[company_id].dashboard_overview(
+                    records,
+                    internal=internal,
+                    filters=filters,
+                    timezone_name=timezone_name,
+                    now=time_bucket,
+                )
+
         return self.activity_cache.get(
-            (company_id, generated_at, internal, filters, timezone_name, time_bucket),
-            lambda: self.adapters[company_id].dashboard_overview(
-                list(
-                    self.store.dashboard_activity_records(
-                        company_id,
-                        internal=internal,
-                    )
-                ),
-                internal=internal,
-                filters=filters,
-                timezone_name=timezone_name,
-                now=time_bucket,
-            ),
+            (company_id, version, internal, filters, timezone_name, time_bucket),
+            build,
         )
 
     def company_adapter(
@@ -63,6 +64,22 @@ class AnalyticsDashboardService:
             ) from exc
 
     def get_dashboard(
+        self,
+        company: CompanyAnalyticsConfig,
+        *,
+        internal: bool,
+        filters: DashboardFilters,
+    ) -> dict[str, Any]:
+        for _ in range(2):
+            try:
+                return self._read_dashboard(company, internal=internal, filters=filters)
+            except SnapshotChanged:
+                continue
+        raise HTTPException(
+            status_code=503, detail="Snapshot changed. Retry the request."
+        )
+
+    def _read_dashboard(
         self,
         company: CompanyAnalyticsConfig,
         *,
@@ -106,11 +123,7 @@ class AnalyticsDashboardService:
             )
             activity = self.cached_dashboard_activity(
                 company.company_id,
-                str(
-                    dict(dashboard.get("snapshot") or {}).get("generated_at")
-                    or dict(dashboard.get("metadata") or {}).get("generated_at")
-                    or "unknown"
-                ),
+                str(snapshot.get("version") or ""),
                 internal,
                 filters,
                 company.timezone,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -67,9 +68,10 @@ class StubSnapshotStore:
     def prepared_view(self, company_id, version, *, internal, view_key):
         return None
 
-    def dashboard_activity_records(self, company_id: str, *, internal: bool):
+    @contextmanager
+    def dashboard_records(self, company_id: str, version: str, *, internal: bool):
         self.dashboard_activity_calls += 1
-        return ()
+        yield ()
 
     def query_records(self, company_id: str, **kwargs):
         self.last_query_kwargs = kwargs
@@ -104,7 +106,11 @@ def company_config(tmp_path: Path, company_id: str):
 
 
 @pytest.fixture
-def portal_app(tmp_path):
+def portal_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "analytics_service.dashboard.dashboard_records",
+        StubSnapshotStore.dashboard_records,
+    )
     clock = MutableClock(datetime(2026, 7, 31, 12, 0, tzinfo=UTC))
     settings = AnalyticsSettings(
         host="127.0.0.1",

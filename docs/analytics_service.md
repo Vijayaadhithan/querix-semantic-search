@@ -28,15 +28,17 @@ records, prepared views, and an atomic active-version switch. A failed refresh r
 failed run but does not replace or delete the last completed dashboard.
 
 Each refresh prepares company and internal activity views for all five standard
-periods and three request scopes, plus the Query Explorer facets. Rolling periods
+periods and three request scopes, plus the Query Explorer facets. For internal
+users it also prepares the all-request and text-search views for `semantic`
+and `direct_semantic` when those paths occur in the snapshot. Rolling periods
 are evaluated **as of the snapshot generation time**, so dashboards stay consistent
 with their source data until the next four-hour refresh. The applied `from`/`to`
 boundaries and snapshot timestamp expose this time basis. Opening a page does not
 decode the query history, including after an API restart.
 
 Candidate query rows are staged before preparing views, while the previous
-snapshot remains active. Preparation does not hold a SQLite write transaction,
-so login/session writes can continue. Activation publishes the candidate and all
+snapshot remains active. Index writes commit every 1,000 rows so login and session
+writes can continue between batches. Activation publishes the candidate and all
 its prepared views together; preparation failures retain the previous snapshot.
 
 SQL refreshes read source tables in 2,000-row batches into a temporary local
@@ -45,10 +47,13 @@ catalogue is loaded; report modules run before individual query records are
 written to a replayable temporary spool. The ads SQL projection reads presence
 or length for large text fields when those are the only values the metrics need.
 Prepared activity views read snapshot rows once per audience into a temporary
-SQLite spool containing only dashboard fields. Facets and repeated activity
-passes read this smaller spool, avoiding repeated reads of large Explorer JSON
-payloads while retaining bounded memory. The spool is removed after each audience
-finishes, including on preparation failure. Per-view durations are logged.
+SQLite spool containing only dashboard fields. It supplies facets and a durable
+compact activity index for each audience. The index uses normalized UTC times,
+execution paths, city IDs and outcomes. Other filters also run in SQLite before
+payload decoding. Each pass reads matching records in batches of 1,000 while
+filter choices and total counts refer to the full snapshot. Index rows retire
+with their snapshot. Older snapshots use a temporary spool until refreshed.
+Per-view durations are logged.
 Exact latency percentiles still collect numeric
 values during each internal view. The temporary source and query spool are
 removed when the refresh ends. CSV refreshes retain the existing in-memory
@@ -62,12 +67,12 @@ APIs retain their HTTP health checks.
 
 Custom filtered dashboard activity caches up to 32 completed summaries per API process.
 Uncached calculations run one at a time across company and internal dashboards,
-so concurrent requests cannot each hold a decoded copy of the snapshot. Requests
+limiting concurrent memory use for latency percentiles and counters. Requests
 for the same view reuse the completed summary after waiting; existing cache hits
 remain available while another view builds. Keys include company, snapshot,
 audience, filters, timezone, and snapshot generation time. Only summaries
 are retained in the cache. Different uncached views may wait for each other;
-single-view memory still scales with the snapshot's record count.
+memory for exact percentiles scales with the number of matched records.
 
 ## Data and audience boundaries
 

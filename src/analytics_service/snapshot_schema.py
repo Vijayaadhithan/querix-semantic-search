@@ -68,6 +68,37 @@ def initialize_snapshot_schema(connection: sqlite3.Connection) -> None:
             started_at DESC
         );
 
+        -- Rows are appended in the same chronological/request-id order as
+        -- the Explorer scan. Keep each audience's compact payload separate.
+        CREATE TABLE IF NOT EXISTS analytics_activity (
+            sequence INTEGER PRIMARY KEY,
+            company_id TEXT NOT NULL,
+            snapshot_version TEXT NOT NULL,
+            internal INTEGER NOT NULL,
+            created_utc TEXT,
+            kind TEXT NOT NULL,
+            execution_path TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            language TEXT NOT NULL,
+            city TEXT NOT NULL,
+            city_id TEXT,
+            ad_type TEXT NOT NULL,
+            categories TEXT NOT NULL,
+            attempts TEXT NOT NULL,
+            payload TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_activity_time
+            ON analytics_activity(company_id, snapshot_version, internal, created_utc);
+        CREATE INDEX IF NOT EXISTS idx_activity_path
+            ON analytics_activity(company_id, snapshot_version, internal,
+                                  execution_path, created_utc);
+        CREATE INDEX IF NOT EXISTS idx_activity_city
+            ON analytics_activity(company_id, snapshot_version, internal,
+                                  city_id, created_utc);
+        CREATE INDEX IF NOT EXISTS idx_activity_outcome
+            ON analytics_activity(company_id, snapshot_version, internal,
+                                  outcome, created_utc);
+
         CREATE TABLE IF NOT EXISTS analytics_prepared_views (
             company_id TEXT NOT NULL,
             snapshot_version TEXT NOT NULL,

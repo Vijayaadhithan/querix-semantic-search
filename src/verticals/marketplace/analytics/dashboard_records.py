@@ -7,6 +7,15 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from analytics_service.activity_records import (
+    record_categories as _record_categories,
+)
+from analytics_service.activity_records import (
+    record_datetime as _record_datetime,
+)
+from analytics_service.activity_records import (
+    record_request_kind as _record_request_kind,
+)
 from analytics_service.filters import (
     PERIOD_OPTIONS,
     DashboardFilters,
@@ -37,19 +46,6 @@ def _aware_boundary(value: datetime | None, timezone: ZoneInfo) -> datetime | No
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone)
     return value.astimezone(UTC)
-
-
-def _record_datetime(record: dict[str, Any]) -> datetime | None:
-    raw = str(record.get("created_at") or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def _normalized_choice(value: str | None) -> str | None:
@@ -93,32 +89,10 @@ def _resolve_window(
     return period, created_from, created_to
 
 
-def _record_categories(record: dict[str, Any]) -> set[str]:
-    categories = {
-        str(value).strip()
-        for value in record.get("categories") or []
-        if str(value).strip()
-    }
-    applied = dict(record.get("filters") or {})
-    for name in ("main_category", "subcategory"):
-        value = str(applied.get(name) or "").strip()
-        if value:
-            categories.add(value)
-    return categories
-
-
 def _record_attempts(record: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         attempt for attempt in record.get("attempts") or [] if isinstance(attempt, dict)
     ]
-
-
-def _record_request_kind(record: dict[str, Any]) -> str:
-    request_kind = str(record.get("request_kind") or "").strip().casefold()
-    if request_kind:
-        return request_kind
-    has_text = bool(str(record.get("normalized_query") or "").strip())
-    return "text_search" if has_text else "catalogue_browse"
 
 
 def _matches(

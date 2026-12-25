@@ -268,14 +268,18 @@ def build_dashboard_overview(
         timezone=timezone,
         now=now,
     )
-    filtered = _FilteredRecords(
-        records,
-        filters=filters,
-        created_from=created_from,
-        created_to=created_to,
-        internal=internal,
-        request_scope=request_scope,
-    )
+    select_activity = getattr(records, "select_activity", None)
+    if callable(select_activity):
+        filtered = select_activity(filters, created_from, created_to, request_scope)
+    else:
+        filtered = _FilteredRecords(
+            records,
+            filters=filters,
+            created_from=created_from,
+            created_to=created_to,
+            internal=internal,
+            request_scope=request_scope,
+        )
     overview = (
         _internal_overview(filtered, filters)
         if internal

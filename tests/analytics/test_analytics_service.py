@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import NullPool
 
+from analytics_service import dashboard as analytics_dashboard
 from analytics_service import source as analytics_source
 from analytics_service.api import create_app
 from analytics_service.auth import (
@@ -1065,14 +1066,19 @@ def test_dashboard_api_cache_separates_filters_and_refreshes(tmp_path, monkeypat
     refresh = AnalyticsRefreshService(FakeSource(analytics_data()), store)
     refresh.refresh(company)
     calls = []
-    original = store.dashboard_activity_records
+    original = analytics_dashboard.dashboard_records
 
-    def records(company_id, *, internal, version=None):
-        if version is None:
-            calls.append((company_id, internal))
-        return original(company_id, internal=internal, version=version)
+    def records(store, company_id, version, *, internal):
+        calls.append((company_id, internal, version))
+        return original(store, company_id, version, internal=internal)
 
-    monkeypatch.setattr(store, "dashboard_activity_records", records)
+    monkeypatch.setattr(analytics_dashboard, "dashboard_records", records)
+    scan = store.iter_dashboard_activity_records
+    monkeypatch.setattr(
+        store,
+        "iter_dashboard_activity_records",
+        lambda *a, **kw: pytest.fail("API scanned full history"),
+    )
     app = create_app(
         settings=settings,
         registry=AnalyticsRegistry({"gainr": company}),
@@ -1089,6 +1095,7 @@ def test_dashboard_api_cache_separates_filters_and_refreshes(tmp_path, monkeypat
         assert len(calls) == 1
         assert client.get(path, params={"outcome": "zero_result"}).status_code == 200
         assert len(calls) == 1
+        monkeypatch.setattr(store, "iter_dashboard_activity_records", scan)
         refresh.refresh(company)
         updated = client.get(path)
         assert updated.status_code == 200

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, Protocol
 
 from analytics_service.contracts import AnalyticsComputation, AnalyticsContract
@@ -31,7 +31,7 @@ class CompanyAnalyticsAdapter(Protocol):
 
     def dashboard_overview(
         self,
-        records: list[dict[str, Any]],
+        records: Iterable[dict[str, Any]],
         *,
         internal: bool,
         filters: DashboardFilters,

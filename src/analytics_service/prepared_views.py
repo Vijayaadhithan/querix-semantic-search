@@ -9,10 +9,12 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .activity_index import INDEX_KEY, IndexedActivity, build_activity_index
 from .adapters import CompanyAnalyticsAdapter
 from .config import CompanyAnalyticsConfig
 from .filters import PERIOD_OPTIONS, REQUEST_SCOPE_OPTIONS, DashboardFilters
@@ -130,17 +132,59 @@ class SnapshotActivityRecords:
             yield json.loads(row["payload_json"])
 
 
+@contextmanager
+def dashboard_records(
+    store: AnalyticsSnapshotStore, company_id: str, version: str, *, internal: bool
+):
+    # Pin all passes to one version even if a refresh publishes mid-request.
+    with store._connection() as connection:
+        connection.execute("BEGIN")
+        row = connection.execute(
+            """SELECT v.payload_json FROM analytics_snapshots s
+               LEFT JOIN analytics_prepared_views v ON v.company_id=s.company_id
+                 AND v.snapshot_version=s.active_version
+                 AND v.internal=? AND v.view_key=?
+               WHERE s.company_id=? AND s.active_version=?""",
+            (int(internal), INDEX_KEY, company_id, version),
+        ).fetchone()
+        if row is None:
+            raise SnapshotChanged
+        if row[0] is not None:
+            yield IndexedActivity(
+                connection, company_id, version, internal, json.loads(row[0])
+            )
+            return
+    # Legacy snapshots have no compact index. Spill to disk until refreshed.
+    with SnapshotActivityRecords(
+        store, company_id, version, internal=internal
+    ) as records:
+        if (
+            store.dashboard(company_id, internal=internal)["snapshot"]["version"]
+            != version
+        ):
+            raise SnapshotChanged
+        yield records
+
+
+class SnapshotChanged(Exception):
+    """The snapshot was replaced while a request waited for the build lock."""
+
+
 def activity_view_key(filters: DashboardFilters) -> str | None:
-    """Only standard period/scope combinations have precomputed summaries."""
+    """Recognize standard and commonly requested execution-path views."""
     if filters.period == "custom" or filters.period not in PERIOD_OPTIONS:
         return None
     if filters.request_scope not in REQUEST_SCOPE_OPTIONS:
         return None
+    path = filters.execution_path
+    if path is not None and path not in ("semantic", "direct_semantic"):
+        return None
     if filters != DashboardFilters(
-        period=filters.period, request_scope=filters.request_scope
+        period=filters.period, request_scope=filters.request_scope, execution_path=path
     ):
         return None
-    return f"activity:v2:{filters.period}:{filters.request_scope}"
+    key = f"activity:v2:{filters.period}:{filters.request_scope}"
+    return f"{key}:{path}" if path else key
 
 
 def prepare_snapshot_views(
@@ -152,8 +196,7 @@ def prepare_snapshot_views(
     generated_at: str,
 ) -> None:
     # Periods are evaluated as of the snapshot, just like its report modules.
-    # Cache only one audience's compact records on disk. Repeated passes no
-    # longer reread large Explorer payloads and compete for the worker's cache.
+    # Stage one audience at a time, then read the same index the API will use.
     anchor = datetime.fromisoformat(generated_at)
     for internal in (False, True):
         with SnapshotActivityRecords(
@@ -171,35 +214,59 @@ def prepare_snapshot_views(
                 records.available_filters = availability_builder(
                     records, internal=internal
                 )
+            metadata = build_activity_index(
+                store,
+                company.company_id,
+                version,
+                internal=internal,
+                records=records,
+                available=records.available_filters or {},
+            )
+        with store._connection() as connection:
+            indexed = IndexedActivity(
+                connection, company.company_id, version, internal, metadata
+            )
+            paths = [None]
+            if internal:
+                paths.extend(
+                    path
+                    for path in ("semantic", "direct_semantic")
+                    if path in indexed.available_filters.get("execution_paths", ())
+                )
             for period in PERIOD_OPTIONS:
                 if period == "custom":
                     continue
                 for scope in REQUEST_SCOPE_OPTIONS:
-                    started = time.monotonic()
-                    filters = DashboardFilters(period=period, request_scope=scope)
-                    payload = adapter.dashboard_overview(
-                        records,
-                        internal=internal,
-                        filters=filters,
-                        timezone_name=company.timezone,
-                        now=anchor,
-                    )
-                    store.save_prepared_view(
-                        company.company_id,
-                        version,
-                        internal=internal,
-                        view_key=activity_view_key(filters),
-                        payload=payload,
-                    )
-                    LOGGER.info(
-                        "Prepared activity view company=%s internal=%s period=%s "
-                        "scope=%s duration_ms=%.1f",
-                        company.company_id,
-                        internal,
-                        period,
-                        scope,
-                        (time.monotonic() - started) * 1000,
-                    )
+                    for path in paths:
+                        if path and scope == "browse":
+                            continue
+                        started = time.monotonic()
+                        filters = DashboardFilters(
+                            period=period, request_scope=scope, execution_path=path
+                        )
+                        payload = adapter.dashboard_overview(
+                            indexed,
+                            internal=internal,
+                            filters=filters,
+                            timezone_name=company.timezone,
+                            now=anchor,
+                        )
+                        store.save_prepared_view(
+                            company.company_id,
+                            version,
+                            internal=internal,
+                            view_key=activity_view_key(filters),
+                            payload=payload,
+                        )
+                        LOGGER.info(
+                            "Prepared activity view company=%s internal=%s period=%s "
+                            "scope=%s path=%s duration_ms=%.1f",
+                            company.company_id,
+                            internal,
+                            period,
+                            scope,
+                            path,
+                            (time.monotonic() - started) * 1000,
+                        )
                 log_refresh_memory(f"prepared_internal_{internal}_{period}")
-        del records
         gc.collect()
