@@ -129,6 +129,10 @@ With `compound_inline: true`, the same command builds a compact metadata
 lookup per generation. Insert, metadata update, delete and truncate triggers
 keep it synchronized. Startup warms its heap and indexes. The API probes
 the filtered count using text equality, membership and numeric fee bounds.
+Category and subcategory names and IDs are supported. On older lookups the
+same command adds the main category ID and commits its backfill, trigger
+upgrade and index together. Until the index exists, search uses the original
+filter path.
 For up to `city_inline_max_rows` matches with city IDs it ranks against
 the existing inline embeddings, fetches the winners and rechecks the source
 predicates. Look for `vector_strategy=exact_compound_inline` and compare top

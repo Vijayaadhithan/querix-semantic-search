@@ -25,7 +25,10 @@ DRIVER = {
 }
 
 
-@pytest.mark.parametrize("where", [DRIVER, PRICE, {"subcategory_id": {"$in": [1, 2]}}])
+@pytest.mark.parametrize(
+    "where",
+    [DRIVER, PRICE, {"subcategory_id": {"$in": [1, 2]}}, {"main_category_id": 12}],
+)
 def test_compound_inline_rechecks_original_constraints_on_winners(where):
     statements = []
 
@@ -130,7 +133,8 @@ def test_cityless_or_over_limit_uses_original_query(n, with_city):
 @pytest.mark.skipif(
     not os.getenv("TEST_PGVECTOR_SOCKET"), reason="needs local pgvector"
 )
-def test_compound_projection_lifecycle_and_exact_ranking():
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_compound_projection_lifecycle_and_exact_ranking(upgrade):
     config = PostgresRuntimeConfig(
         host=os.environ["TEST_PGVECTOR_SOCKET"],
         port=int(os.getenv("TEST_PGVECTOR_PORT", "5432")),
@@ -148,7 +152,7 @@ def test_compound_projection_lifecycle_and_exact_ranking():
     collection = PgVectorCollection(config, table, 3, create=True, **options)
     try:
         docs = [
-            {**DRIVER, "city_id": 129, "rental_fee": "100"},
+            {**DRIVER, "city_id": 129, "rental_fee": "100", "main_category_id": 12},
             {**DRIVER, "city_id": 130, "rental_fee": 200},
             {**DRIVER, "city_id": 129, "rental_fee": "invalid"},
             {**DRIVER, "city_id": 129, "rental_fee": 201, "rental_duration": "Hour"},
@@ -174,13 +178,26 @@ def test_compound_projection_lifecycle_and_exact_ranking():
         assert search(before, DRIVER) == expected
         assert before.last_query_metrics()["strategy"] == "exact_filtered"
         ensure_compound_filters(config, table)
+        if upgrade:
+            # Simulate the original projection with only category names.
+            with postgres_connection(config) as db:
+                db.execute(
+                    f"ALTER TABLE {table}_compound_filters DROP COLUMN main_category_id"
+                )
+            old = PgVectorCollection(config, table, 3, compound_inline=True, **options)
+            assert old._compound_filters_sql is None
         ensure_compound_filters(config, table)
         current = PgVectorCollection(config, table, 3, compound_inline=True, **options)
+        assert search(current, {"main_category_id": 12})["ids"] == [["a"]]
+        assert current.last_query_metrics()["strategy"] == "exact_compound_inline"
         assert search(current, DRIVER) == expected
         assert current.last_query_metrics()["strategy"] == "exact_compound_inline"
         assert search(current, PRICE)["ids"] == [["a", "b"]]
-        current.update_metadatas(ids=["b"], metadatas=[{**docs[1], "rental_fee": 99}])
+        current.update_metadatas(
+            ids=["b"], metadatas=[{**docs[1], "rental_fee": 99, "main_category_id": 12}]
+        )
         assert search(current, PRICE)["ids"] == [["a"]]
+        assert search(current, {"main_category_id": 12})["ids"] == [["a", "b"]]
         current.delete(ids=["a"])
         assert search(current, PRICE)["ids"] == [[]]
         current.upsert(

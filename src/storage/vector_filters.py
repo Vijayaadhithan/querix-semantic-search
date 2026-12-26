@@ -20,6 +20,9 @@ FILTER_INDEX_KEYS = (
 )
 
 
+COMPOUND_KEYS = (*FILTER_INDEX_KEYS, "main_category_id")
+
+
 def _metadata_key_literal(key: str) -> str:
     if "\x00" in key:
         raise ValueError("PostgreSQL metadata keys cannot contain null bytes")
@@ -62,7 +65,7 @@ def _metadata_filter_sql(
         column = TYPED_FILTER_COLUMNS.get(key) if typed_price_filters else None
         if projected:
             # SQL identifiers must come from this fixed allowlist only.
-            if key not in (*FILTER_INDEX_KEYS, "rental_fee"):
+            if key not in (*COMPOUND_KEYS, "rental_fee"):
                 raise ValueError("Unknown projected filter")
             column = key
         # Keep text equality and IN on the original JSON text for numeric fees.
@@ -181,7 +184,7 @@ def supports_compound_filters(where: dict[str, Any]) -> bool:
         if key == "rental_fee":
             if not isinstance(value, dict) or not value.keys() <= {"$gte", "$lte"}:
                 return False
-        elif key not in FILTER_INDEX_KEYS or (
+        elif key not in COMPOUND_KEYS or (
             isinstance(value, dict) and value.keys() != {"$in"}
         ):
             return False

@@ -27,6 +27,7 @@ from storage.vector_city_membership import (
     prewarm_city_membership,
 )
 from storage.vector_compound_filters import (
+    compound_filters_ready,
     compound_filters_table,
     ensure_compound_filters,
     has_compound_filters,
@@ -309,7 +310,7 @@ class PgVectorCollection:
                                 self._city_embeddings_sql = projection
                 if self.compound_inline and self._city_embeddings_sql:
                     filters = compound_filters_table(self.config, self.table)
-                    if has_compound_filters(cursor, self._qualified(), filters):
+                    if compound_filters_ready(cursor, self._qualified(), filters):
                         self._compound_filters_sql = filters
                 if self.typed_price_filters:
                     self._typed_filter_columns_ready = has_typed_filter_columns(

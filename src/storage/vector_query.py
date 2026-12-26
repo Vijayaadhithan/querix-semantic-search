@@ -169,13 +169,19 @@ def _optimized_query_rows(
 ) -> tuple[list[dict[str, Any]], str, int | None]:
     strategy = "hnsw"
     eligible_rows: int | None = None
-    indexed_filter = (
-        filter_clause
-        and exact_filter_max_rows is not None
-        and exact_filter_max_rows > 0
-        and _filter_uses_index(where)
+    can_probe = bool(
+        filter_clause and exact_filter_max_rows and exact_filter_max_rows > 0
     )
-    if indexed_filter:
+    indexed_filter = can_probe and _filter_uses_index(where)
+    compound_filter = (
+        can_probe
+        and compound_filters_sql
+        and city_embeddings_sql
+        and city_inline_max_rows > 0
+        and where
+        and supports_compound_filters(where)
+    )
+    if indexed_filter or compound_filter:
         # A singleton IN from a list-valued filter is also an equality.
         # Never drop another constraint when switching to the lookup.
         use_membership = (
@@ -188,14 +194,7 @@ def _optimized_query_rows(
                 or where["city_id"].keys() == {"$in"}
             )
         )
-        if (
-            not use_membership
-            and compound_filters_sql
-            and city_embeddings_sql
-            and city_inline_max_rows > 0
-            and where
-            and supports_compound_filters(where)
-        ):
+        if not use_membership and compound_filter:
             predicate, params = _metadata_filter_sql(where, projected=True)
             _set_statement_budget(cursor, deadline)
             cursor.execute(
@@ -233,6 +232,7 @@ def _optimized_query_rows(
                     (vector_literal, *params, n_results, *filter_params),
                 )
                 return cursor.fetchall(), "exact_compound_inline", probe["n"]
+    if indexed_filter:
         # On broad cities a sequential scan detoasts thousands of metadata
         # values just to choose a ranking strategy. Scope the index preference
         # to this probe on the query's dedicated autocommit connection.
