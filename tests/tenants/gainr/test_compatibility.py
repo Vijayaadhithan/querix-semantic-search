@@ -1123,8 +1123,9 @@ def test_search_ready_catalog_counts_without_materializing_full_rows(
         assert "FORCE INDEX" not in page_query
 
 
-def test_search_ready_catalog_promotes_boosts_before_price_sort_and_paging(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("sort_order", [None, "price_asc", "price_desc"])
+def test_search_ready_catalog_promotes_boosts_before_sort_and_paging(
+    tmp_path, monkeypatch, sort_order
 ):
     repository = GainrDatabaseRepository(
         profile(tmp_path, serves_cards_from_search_ready=True)
@@ -1162,7 +1163,7 @@ def test_search_ready_catalog_promotes_boosts_before_price_sort_and_paging(
         search_term="car",
         page=2,
         page_size=20,
-        sort_order="price_asc",
+        sort_order=sort_order,
         allowed_ad_types={"1"},
         boosted_ids={"25", "2"},
     )
@@ -1170,8 +1171,18 @@ def test_search_ready_catalog_promotes_boosts_before_price_sort_and_paging(
     assert len(executions) == 2
     assert "COUNT(*) AS total" in executions[0][0]
     assert "boost_ads" not in executions[0][0]
-    assert "ORDER BY CASE WHEN sr.id IN (%s, %s) THEN 0 ELSE 1 END" in executions[1][0]
-    assert "sr.rental_fee ASC" in executions[1][0]
+    order = executions[1][0].split("ORDER BY ")[1].split("LIMIT")[0].strip()
+    if sort_order is None:
+        assert order == (
+            "CASE WHEN sr.id IN (%s, %s) THEN "
+            "CASE WHEN sr.user_is_aadhaar_gst_verified = 1 THEN 0 ELSE 1 END "
+            "ELSE 2 END, sr.updated_at DESC, sr.id DESC"
+        )
+    else:
+        assert order.startswith("CASE WHEN sr.id IN (%s, %s) THEN 0 ELSE 1 END")
+        assert "user_is_aadhaar_gst_verified" not in order
+        direction = "ASC" if sort_order == "price_asc" else "DESC"
+        assert f"sr.rental_fee {direction}" in order
     assert executions[1][1] == ("Car", "1", "2", "25", 20, 20)
 
 
@@ -1740,6 +1751,7 @@ def test_semantic_boost_lookup_reuses_live_card_filters(tmp_path, monkeypatch):
     )
     assert rows == [{"id": 19}]
     ((sql, params),) = calls
+    assert "sr.user_is_aadhaar_gst_verified" in sql.split("FROM")[0]
     for token in (
         "`sr`.`is_search_active` = 1",
         "live_ad.status = 1",

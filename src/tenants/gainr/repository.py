@@ -153,7 +153,7 @@ class GainrDatabaseRepository:
                 f"""
                 SELECT sr.id, sr.title, sr.main_category_name, sr.subcategory_name,
                        sr.city_name, sr.locality_name, sr.state_name, sr.rental_fee,
-                       sr.embedding_content
+                       sr.embedding_content, sr.user_is_aadhaar_gst_verified
                 FROM {source}
                 WHERE {where}
                 ORDER BY sr.id DESC
@@ -323,7 +323,18 @@ class GainrDatabaseRepository:
         boost_params: tuple[str, ...] = ()
         if boosted_ids:
             placeholders = ", ".join("%s" for _ in boosted_ids)
-            order = f"CASE WHEN sr.id IN ({placeholders}) THEN 0 ELSE 1 END, {order}"
+            # Filter-only results have no semantic scores. Break ties only
+            # inside the promoted group, preserving price and organic order.
+            if sort_order is None and self.serves_cards_from_search_ready:
+                order = (
+                    f"CASE WHEN sr.id IN ({placeholders}) THEN "
+                    "CASE WHEN sr.user_is_aadhaar_gst_verified = 1 THEN 0 ELSE 1 END "
+                    f"ELSE 2 END, {order}"
+                )
+            else:
+                order = (
+                    f"CASE WHEN sr.id IN ({placeholders}) THEN 0 ELSE 1 END, {order}"
+                )
             boost_params = tuple(boosted_ids)
         offset = (page - 1) * page_size
         categorical = resolved_filters.get("categorical", {})

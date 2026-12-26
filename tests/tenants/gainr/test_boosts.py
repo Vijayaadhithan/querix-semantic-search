@@ -103,3 +103,53 @@ def test_multiple_matches_keep_price_or_relevance_order():
     assert promote(matches, result, None, 20) == ["14", "15"]
     assert promote(matches, result, "price_asc", 20) == ["15", "14"]
     assert result["product_ids"] == ["15", "14", "1", "2"]
+
+
+@pytest.mark.parametrize(
+    "flag,score,expected",
+    [
+        ("1", 0.98, ["15", "14"]),
+        (1, 0.95, ["15", "14"]),
+        (1, 0.949, ["14", "15"]),
+        (2, 0.99, ["14", "15"]),
+        (None, 1.0, ["14", "15"]),
+    ],
+)
+def test_only_verified_boosts_win_close_matches(flag, score, expected):
+    rows = [ROWS[-2], {**ROWS[-1], "user_is_aadhaar_gst_verified": flag}]
+    matches = match_boosts(rows, "massage therapist", {}, {}, {}, {})
+    result = {
+        "product_ids": [3, 14, 2, "15"],
+        "supplemental_scores": {"14": 1.0, "15": score},
+    }
+    assert promote(matches, result, None, 4) == expected
+    assert result["product_ids"] == [*expected, "3", "2"]
+    assert promote(matches, result, "price_desc", 4) == ["14", "15"]
+    assert promote(matches, result, "price_asc", 4) == ["15", "14"]
+
+
+def test_verification_never_crosses_match_tiers_or_rescues_weak_boost():
+    rows = [ROWS[-2], {**ROWS[-1], "user_is_aadhaar_gst_verified": 1}]
+    matches = match_boosts(rows, "male massage therapist", {}, {}, {}, {})
+    result = {
+        "product_ids": [3, 4],
+        "best_score": 1.0,
+        "supplemental_scores": {"14": 0.90, "15": 0.92},
+    }
+    assert promote(matches, result, None, 4) == ["14", "15"]
+    result = {
+        "product_ids": [3, 4],
+        "best_score": 1.0,
+        "supplemental_scores": {"14": 0.76, "15": 0.74},
+    }
+    assert promote(matches, result, None, 4) == ["14"]
+    assert result["product_ids"] == ["14", "3", "4"]
+
+
+def test_unscored_boosts_tie_only_with_each_other():
+    rows = [ROWS[-2], {**ROWS[-1], "user_is_aadhaar_gst_verified": 1}]
+    matches = match_boosts(rows, "massage therapist", {}, {}, {}, {})
+    result = {"product_ids": []}
+    assert promote(matches, result, None, 4) == ["15", "14"]
+    result["supplemental_scores"] = {"14": 0.82}
+    assert promote(matches, result, None, 4) == ["14", "15"]

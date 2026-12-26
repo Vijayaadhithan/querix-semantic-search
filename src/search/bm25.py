@@ -570,7 +570,7 @@ class PersistentBM25Index:
                 "THEN 1 ELSE 0 END, rental_fee IS NULL, "
                 "rental_fee DESC, rowid DESC"
             ),
-        }.get(sort_order, "user_is_aadhaar_gst_verified DESC, rowid DESC")
+        }.get(sort_order, "(user_is_aadhaar_gst_verified IS 1) DESC, rowid DESC")
         if sort_order in {"price_asc", "price_desc"}:
             params.append(UNPRICED_RENTAL_FEE_CEILING)
         params.extend((top_k, offset))

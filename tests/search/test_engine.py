@@ -3457,3 +3457,27 @@ def test_supplemental_scores_do_not_take_organic_slots_or_leak_between_caches(
     assert not search({})["supplemental_scores"]
     assert len(calls) == 3
     index.close()
+
+
+def test_bm25_related_results_only_prioritize_status_one(tmp_path):
+    index = PersistentBM25Index(tmp_path / "verified-tail.sqlite3")
+    try:
+        index.upsert(
+            [
+                product_row(
+                    str(i),
+                    city_id=129,
+                    user_is_aadhaar_gst_verified=status,
+                    rental_fee=100 * i,
+                )
+                for i, status in enumerate((1, 2, None, 0, 1, 2), 1)
+            ]
+        )
+        filters = {"categorical": {"city_id": 129}}
+        page1 = index.browse(filters, 3)
+        page2 = index.browse(filters, 3, offset=3)
+        assert [r["doc_id"] for r in page1 + page2] == ["5", "1", "6", "4", "3", "2"]
+        priced = index.browse(filters, 6, sort_order="price_asc")
+        assert [r["doc_id"] for r in priced] == ["1", "2", "3", "4", "5", "6"]
+    finally:
+        index.close()

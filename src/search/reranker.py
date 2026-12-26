@@ -446,10 +446,16 @@ def rerank(
     return results
 
 
+def _verified_candidate(candidate):
+    metadata = candidate.get("metadata") or {}
+    return str(metadata.get("user_is_aadhaar_gst_verified", "")).strip() == "1"
+
+
 def prioritize_verified_within_relevance_bands(
     ranked,
     *,
     relative_band=0.05,
+    is_verified=_verified_candidate,
 ):
     """Prefer verified owners only when relevance scores are close.
 
@@ -466,21 +472,11 @@ def prioritize_verified_within_relevance_bands(
         anchor = float(ranked[start][1])
         tolerance = abs(anchor) * relative_band
         end = start + 1
-        while end < len(ranked) and anchor - float(ranked[end][1]) <= tolerance:
+        floor = anchor - tolerance
+        while end < len(ranked) and float(ranked[end][1]) >= floor:
             end += 1
         band = ranked[start:end]
-        band.sort(
-            key=lambda item: (
-                str(
-                    (item[0].get("metadata") or {}).get(
-                        "user_is_aadhaar_gst_verified",
-                        "",
-                    )
-                ).strip()
-                == "1"
-            ),
-            reverse=True,
-        )
+        band.sort(key=lambda item: is_verified(item[0]), reverse=True)
         prioritized.extend(band)
         start = end
     return prioritized

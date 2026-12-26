@@ -2,6 +2,8 @@
 
 import re
 from dataclasses import dataclass
+from itertools import groupby
+from operator import attrgetter
 
 from ingestion.documents import prepare_content_document
 from search.planner_rules import (
@@ -10,6 +12,7 @@ from search.planner_rules import (
     FAST_PATH_PRICE_TOKENS,
     FAST_PATH_SORT_TOKENS,
 )
+from search.reranker import prioritize_verified_within_relevance_bands
 from tenants.gainr.policy import GainrSearchPolicy
 
 # Keep the extra hosted payload bounded even when many campaigns are active.
@@ -29,6 +32,7 @@ class Boost:
     document: str
     exact: bool
     fee: float
+    verified: bool
 
 
 def promotion_filters(query: str, planned: dict, effective: dict) -> dict:
@@ -107,6 +111,7 @@ def match_boosts(rows, query, plan, effective, aliases, category_index) -> list[
                 candidate["text"],
                 exact,
                 float(row.get("rental_fee") or 0),
+                str(row.get("user_is_aadhaar_gst_verified", "")).strip() == "1",
             )
         )
     return sorted(matches, key=lambda item: not item.exact)
@@ -128,8 +133,23 @@ def promote(matches: list[Boost], result: dict, sort_order, limit: int) -> list[
     if sort_order in {"price_asc", "price_desc"}:
         direction = 1 if sort_order == "price_asc" else -1
         eligible.sort(key=lambda item: (item.fee <= 1, direction * item.fee))
-    else:
-        eligible.sort(key=lambda item: (not item.exact, -scores.get(item.id, 0)))
+    elif len(eligible) > 1:
+        # Keep exact, partial and unscored matches in their own groups.
+        # Unscored exact matches tie with each other only.
+        def tier(item):
+            return not item.exact, item.id not in scores
+
+        eligible.sort(key=lambda item: (tier(item), -scores.get(item.id, 0)))
+        ordered = []
+        for _, group in groupby(eligible, key=tier):
+            ranked = [(item, scores.get(item.id, 0)) for item in group]
+            ordered.extend(
+                item
+                for item, _score in prioritize_verified_within_relevance_bands(
+                    ranked, is_verified=attrgetter("verified")
+                )
+            )
+        eligible = ordered
     promoted = [item.id for item in eligible]
     if promoted:
         # The engine and cache can return different ID types. Merge once,
