@@ -56,6 +56,7 @@ class SearchRankingMixin:
         query_plan: dict | None = None,
         top_k: int | None = None,
         trace_id: str = "-",
+        supplemental_documents: dict[str, str] | None = None,
     ) -> dict:
         load_seconds = self.ensure_reranker()
         if query_plan is not None:
@@ -95,6 +96,8 @@ class SearchRankingMixin:
         )
         effective_top_k = RERANK_TOP_K if top_k is None else top_k
 
+        supplemental_scores = {}
+
         def run_rerank():
             return rerank(
                 ranking_query,
@@ -102,6 +105,8 @@ class SearchRankingMixin:
                 self.ranker,
                 effective_top_k,
                 diversity_top_k=effective_top_k,
+                supplemental_documents=supplemental_documents,
+                supplemental_scores=supplemental_scores,
             )
 
         def fallback_rank(exc: Exception) -> dict:
@@ -182,4 +187,6 @@ class SearchRankingMixin:
             "provider": provider,
             "attempts": attempts,
             "degraded": False,
+            "supplemental_scores": supplemental_scores,
+            "best_score": max((float(r["score"]) for r in results), default=0.0),
         }

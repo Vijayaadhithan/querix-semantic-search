@@ -20,7 +20,7 @@ from tenants.gainr.models import (
     _unique,
 )
 from tenants.gainr.relations import GainrRelationHydrator
-from tenants.gainr.sql_filters import build_where_clause
+from tenants.gainr.sql_filters import ACTIVE_BOOST_IDS, build_where_clause
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -131,6 +131,36 @@ class GainrDatabaseRepository:
                 """
             )
             return {str(row["ads_id"]) for row in cursor.fetchall()}
+
+    @retry_transient_mysql_read
+    def eligible_boosts(
+        self,
+        resolved_filters: dict,
+        request_filter: GainrSearchFilter,
+        allowed_ad_types: set[str],
+    ) -> list[dict]:
+        """One live, date-bounded lookup independent of retrieval depth."""
+        where, params = self._where_clause(
+            resolved_filters, request_filter, allowed_ad_types=allowed_ad_types
+        )
+        if request_filter.category_type != 3:
+            where = f"sr.id IN ({ACTIVE_BOOST_IDS}) AND {where}"
+        source = f"{self.search_table} AS sr"
+        if not self.serves_cards_from_search_ready:
+            source += f" JOIN {self.result_table} AS a ON a.id = sr.id"
+        with self.connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                SELECT sr.id, sr.title, sr.main_category_name, sr.subcategory_name,
+                       sr.city_name, sr.locality_name, sr.state_name, sr.rental_fee,
+                       sr.embedding_content
+                FROM {source}
+                WHERE {where}
+                ORDER BY sr.id DESC
+                """,
+                params,
+            )
+            return list(cursor.fetchall())
 
     @retry_transient_mysql_read
     def suggestions(self, term: str, limit: int) -> list[str]:

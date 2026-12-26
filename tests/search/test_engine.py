@@ -3390,3 +3390,70 @@ def test_gainr_pain_filters_before_ranking_and_never_pads(tmp_path, monkeypatch)
     finally:
         engine.close()
         index.close()
+
+
+def test_supplemental_scores_do_not_take_organic_slots_or_leak_between_caches(
+    tmp_path,
+    monkeypatch,
+):
+    calls = []
+
+    class Ranker:
+        def compute_score(self, pairs):
+            calls.append([pair[1] for pair in pairs])
+            return [0.8, 0.6, 0.99][: len(pairs)]
+
+    index = build_index(tmp_path / "score-cache.sqlite3")
+    engine = ProductSearchEngine(
+        collection=FakeCollection(),
+        bm25_index=index,
+        shared_plan_cache=DictSharedCache(),
+        ranker=Ranker(),
+        semantic_related_tail_enabled=False,
+    )
+    candidates = [
+        {
+            "id": str(i),
+            "text": f"car {i}",
+            "metadata": {
+                "source_type": "mysql",
+                "source_table": engine.search_table,
+                engine.search_id_column: i,
+            },
+        }
+        for i in (1, 2)
+    ]
+    monkeypatch.setattr(
+        engine,
+        "retrieve",
+        lambda *_args, **_kwargs: {
+            "candidates": candidates,
+            "hybrid_tail_candidates": [],
+        },
+    )
+
+    def search(documents):
+        return engine.search(
+            "car please",
+            limit=2,
+            hydrate_products=False,
+            planned_result={
+                "query_plan": default_query_plan("car please"),
+                "resolved_filters": {"categorical": {}},
+                "unresolved_filters": {},
+            },
+            supplemental_documents=documents,
+        )
+
+    first = search({"3": "car 3"})
+    cached = search({"3": "car 3"})
+    assert cached["result_cache_hit"]
+    assert calls == [["car 1", "car 2", "car 3"]]
+    for result in (first, cached):
+        assert result["supplemental_scores"] == {"3": 0.99}
+        assert result["best_score"] == 0.8
+        assert list(map(str, result["product_ids"])) == ["1", "2"]
+    assert not search({"3": "edited"})["result_cache_hit"]
+    assert not search({})["supplemental_scores"]
+    assert len(calls) == 3
+    index.close()

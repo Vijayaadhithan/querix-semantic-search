@@ -13,6 +13,14 @@ from tenants.gainr.models import (
 _BOOST_ADS_TABLE = quote_mysql_identifier("boost_ads")
 
 
+ACTIVE_BOOST_IDS = (
+    f"SELECT boost.ads_id FROM {_BOOST_ADS_TABLE} AS boost "
+    "WHERE boost.deleted_at IS NULL "
+    "AND boost.start_date <= CURDATE() "
+    "AND boost.end_date >= CURDATE()"
+)
+
+
 def append_condition(
     conditions: list[str],
     params: list[Any],
@@ -103,14 +111,7 @@ def build_where_clause(
         elif category_type == 3:
             # The search-ready projection has no boost count. Match the
             # authoritative, date-bounded boost rows used for promotion.
-            conditions.append(
-                "sr.id IN ("
-                f"SELECT boost.ads_id FROM {_BOOST_ADS_TABLE} AS boost "
-                "WHERE boost.deleted_at IS NULL "
-                "AND boost.start_date <= CURDATE() "
-                "AND boost.end_date >= CURDATE()"
-                ")"
-            )
+            conditions.append(f"sr.id IN ({ACTIVE_BOOST_IDS})")
     if request_filter.attribute_value:
         attribute_conditions = []
         for value in request_filter.attribute_value:

@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 
+from tenants.gainr.boosts import (
+    match_boosts,
+    promote,
+    promotion_filters,
+    scoring_documents,
+)
 from tenants.gainr.models import (
     GainrFilterResultRequest,
 )
+
+LOGGER = logging.getLogger("uvicorn.error")
 
 
 @dataclass(frozen=True)
@@ -29,13 +38,32 @@ class GainrSearchPage:
 
 class GainrPageExecutor:
     def __init__(
-        self, profile, product_search_service, repository, indexed_filters, boosted_ids
+        self,
+        profile,
+        product_search_service,
+        repository,
+        indexed_filters,
+        boosted_ids,
+        category_index,
     ):
         self.profile = profile
         self.product_search_service = product_search_service
         self.repository = repository
         self.indexed_filters = indexed_filters
         self.boosted_ids = boosted_ids
+        self.category_index = category_index
+
+    def _boost_rows(self, request, effective, allowed_ad_types):
+        try:
+            return self.repository.eligible_boosts(
+                effective, request.filter, allowed_ad_types
+            )
+        except Exception as exc:
+            LOGGER.warning(
+                "Gainr boost lookup failed error_type=%s; using normal order",
+                type(exc).__name__,
+            )
+            return []
 
     def execute(
         self,
@@ -52,11 +80,22 @@ class GainrPageExecutor:
         engine_ms = database_ms = eligibility_ms = hydration_ms = usage_ms = 0.0
         trace_id = "-"
         eligibility_source = "database"
+        boost_filters = promotion_filters(request.searchTerm, planned, effective)
         if execution_path == "deterministic_filter":
             if speculative_embedding_future is not None:
                 speculative_embedding_future.cancel()
             database_started = time.perf_counter()
             repository_filters = self.indexed_filters(effective)
+            boosted_ids = (
+                self.boosted_ids()
+                if boost_filters == effective
+                else {
+                    str(row["id"])
+                    for row in self._boost_rows(
+                        request, boost_filters, allowed_ad_types
+                    )
+                }
+            )
             rows, total = self.repository.search_catalog(
                 repository_filters,
                 request.filter,
@@ -65,7 +104,7 @@ class GainrPageExecutor:
                 page_size=page_size,
                 sort_order=planned["query_plan"].get("sort_order"),
                 allowed_ad_types=allowed_ad_types,
-                boosted_ids=self.boosted_ids(),
+                boosted_ids=boosted_ids,
             )
             database_ms = (time.perf_counter() - database_started) * 1000
             route = "deterministic"
@@ -96,6 +135,19 @@ class GainrPageExecutor:
             }
             window_limited = False
         else:
+            database_started = time.perf_counter()
+            plan = planned["query_plan"]
+            matches = match_boosts(
+                self._boost_rows(request, boost_filters, allowed_ad_types),
+                request.searchTerm,
+                plan,
+                effective,
+                getattr(
+                    self.product_search_service.engine, "planner_query_aliases", {}
+                ),
+                self.category_index,
+            )
+            database_ms = (time.perf_counter() - database_started) * 1000
             engine_started = time.perf_counter()
             result = self.product_search_service.run_engine_search(
                 request.searchTerm,
@@ -103,6 +155,11 @@ class GainrPageExecutor:
                 limit=self.product_search_service.max_results,
                 ranking_window=(self.profile.compatibility.semantic_ranked_window),
                 planned_result=planned,
+                **(
+                    {"supplemental_documents": scoring_documents(matches)}
+                    if matches
+                    else {}
+                ),
                 resolved_filters=effective,
                 allowed_ad_types=allowed_ad_types,
                 **(
@@ -122,14 +179,21 @@ class GainrPageExecutor:
                 ),
             )
             engine_ms = (time.perf_counter() - engine_started) * 1000
-            boosted_ids = self.boosted_ids()
-            if boosted_ids:
-                result["product_ids"] = sorted(
-                    result.get("product_ids", []),
-                    key=lambda product_id: str(product_id) not in boosted_ids,
+            promoted = promote(
+                matches,
+                result,
+                plan.get("sort_order"),
+                self.product_search_service.max_results,
+            )
+            if matches:
+                LOGGER.info(
+                    "Gainr boosts candidates=%d promoted=%d lookup_ms=%.0f",
+                    len(matches),
+                    len(promoted),
+                    database_ms,
                 )
             trace_id = str(result.get("trace_id") or "-")
-            if database_only_filters or not result.get("products"):
+            if promoted or database_only_filters or not result.get("products"):
                 eligibility_source = "ranked_page"
                 hydration_started = time.perf_counter()
                 rows, total = self.repository.hydrate_ranked_page(

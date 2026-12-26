@@ -376,14 +376,33 @@ def rerank(
     ranker,
     top_k=6,
     diversity_top_k=None,
+    *,
+    supplemental_documents=None,
+    supplemental_scores=None,
 ):
     if not candidates:
         return []
 
     pairs = [[query, candidate["text"]] for candidate in candidates]
+    # Score supplemental documents in the same request. Never let them take
+    # an organic slot, affect title diversity, or change the organic cutoff.
+    supplemental_positions = {}
+    if supplemental_documents:
+        positions = {pair[1]: i for i, pair in enumerate(pairs)}
+        for key, text in supplemental_documents.items():
+            if text not in positions:
+                positions[text] = len(pairs)
+                pairs.append([query, text])
+            supplemental_positions[key] = positions[text]
     scores = ranker.compute_score(pairs)
     if isinstance(scores, (int, float)):
         scores = [scores]
+
+    if supplemental_scores is not None:
+        supplemental_scores.update(
+            (key, float(scores[i])) for key, i in supplemental_positions.items()
+        )
+    scores = scores[: len(candidates)]
 
     ranked = sorted(
         zip(candidates, scores),

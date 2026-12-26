@@ -72,6 +72,7 @@ class GainrCompatibilityService:
             self.repository,
             self._indexed_catalog_filters,
             self._active_boosted_ad_ids,
+            self._category_id_index,
         )
 
     def parse_filter_result(

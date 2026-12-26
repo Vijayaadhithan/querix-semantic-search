@@ -108,11 +108,16 @@ class FakeEngine:
 class FakeRepository:
     def __init__(self):
         self.boosted_ids = set()
+        self.boost_rows = []
         self.catalog_call = None
         self.filter_ids_call = None
         self.hydrate_call = None
         self.ranked_page_call = None
         self.filter_variant_call = None
+
+    def eligible_boosts(self, effective, request_filter, allowed_ad_types):
+        self.boost_args = (effective, request_filter, allowed_ad_types)
+        return self.boost_rows
 
     def active_boosted_ad_ids(self):
         return set(self.boosted_ids)
@@ -762,11 +767,15 @@ def test_boost_lookup_failure_keeps_normal_search_available(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("execution_path", ["semantic", "direct_semantic"])
-def test_semantic_routes_promote_only_existing_boosted_ids_before_paging(
+def test_semantic_routes_add_missing_matches_before_paging(
     tmp_path, monkeypatch, execution_path
 ):
     adapter, engine, repository = service(tmp_path, execution_path=execution_path)
-    repository.boosted_ids = {"25", "999"}
+    repository.boost_rows = [
+        {"id": 25, "title": "Red Bike", "subcategory_name": "Bike"},
+        {"id": 999, "title": "Road Bike", "subcategory_name": "Bike"},
+        {"id": 24, "title": "Toyota Innova", "subcategory_name": "Car"},
+    ]
 
     def search(query, limit=None, **kwargs):
         return {
@@ -791,7 +800,13 @@ def test_semantic_routes_promote_only_existing_boosted_ids_before_paging(
 
     response = adapter.filter_results(request)
 
-    assert [card["id"] for card in response["data"]] == [25, *range(1, 20)]
+    assert [card["id"] for card in response["data"]] == [25, 999, *range(1, 19)]
+    page_two = adapter.filter_results(request.model_copy(update={"page": 2}))
+    assert [card["id"] for card in page_two["data"]] == [*range(19, 25), *range(26, 40)]
+    assert repository.boost_args[2] == {"1"}
+    repository.boost_rows = []
+    expired = adapter.filter_results(request)
+    assert [card["id"] for card in expired["data"]] == list(range(1, 21))
     assert response["last_page"] == 3
     assert "boosted" not in response["data"][0]
 
@@ -1689,3 +1704,83 @@ def test_recent_search_response_matches_gainr_contract(tmp_path, monkeypatch):
     assert all(list(item) == ["id", "value", "is_prosper"] for item in response["data"])
     assert all(isinstance(item["id"], int) for item in response["data"])
     assert len({item["id"] for item in response["data"]}) == 10
+
+
+def test_semantic_boost_lookup_reuses_live_card_filters(tmp_path, monkeypatch):
+    repo = GainrDatabaseRepository(
+        profile(tmp_path, serves_cards_from_search_ready=True)
+    )
+    calls = []
+
+    class Connection:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def execute(self, sql, params):
+            calls.append((sql, params))
+
+        def fetchall(self):
+            return [{"id": 19}]
+
+    @contextmanager
+    def connection():
+        yield Connection()
+
+    monkeypatch.setattr(repo, "connection", connection)
+    rows = repo.eligible_boosts(
+        {"categorical": {"city_id": 129, "user_gender": 2}, "max_rental_fee": 900},
+        GainrSearchFilter(attribute_value=["blue"], fee=[1]),
+        {"1"},
+    )
+    assert rows == [{"id": 19}]
+    ((sql, params),) = calls
+    for token in (
+        "`sr`.`is_search_active` = 1",
+        "live_ad.status = 1",
+        "live_ad.deleted_at",
+        "boost.start_date <= CURDATE()",
+        "boost.end_date >= CURDATE()",
+        "boost.deleted_at IS NULL",
+        "sr.type",
+        "sr.city_id",
+        "sr.user_gender",
+        "sr.rental_fee <=",
+        "sr.is_rent_negotiable",
+        "JSON_CONTAINS",
+    ):
+        assert token in sql
+    assert params == [129, 2, '{"value": "blue"}', 900, "1", 0]
+
+
+def test_semantic_degraded_boost_lookup_preserves_search(tmp_path, monkeypatch):
+    adapter, _, repository = service(tmp_path)
+
+    def unavailable(*args):
+        raise RuntimeError("lookup unavailable")
+
+    monkeypatch.setattr(repository, "eligible_boosts", unavailable)
+    adapter.filter_results(GainrFilterResultRequest(searchTerm="bike"))
+    assert repository.ranked_page_call[0] == [1, 2]
+
+
+@pytest.mark.parametrize("route", ["deterministic_filter", "semantic"])
+def test_stated_city_only_limits_promotions_without_ui_location(tmp_path, route):
+    adapter, _, repo = service(tmp_path, execution_path=route)
+    adapter.filter_results(GainrFilterResultRequest(searchTerm="bike Chennai"))
+    assert repo.boost_args[0]["categorical"]["city_name"] == "Chennai"
+    ordinary = repo.catalog_call[0] if repo.catalog_call else repo.ranked_page_call[1]
+    assert "city_name" not in ordinary["categorical"]
+    adapter.filter_results(
+        GainrFilterResultRequest(
+            searchTerm="bike Chennai", filter=GainrSearchFilter(city_id=142)
+        )
+    )
+    ordinary = repo.catalog_call[0] if repo.catalog_call else repo.ranked_page_call[1]
+    assert ordinary["categorical"]["city_id"] == 142
+    assert "city_name" not in ordinary["categorical"]

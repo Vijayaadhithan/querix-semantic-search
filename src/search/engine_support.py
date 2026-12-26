@@ -332,6 +332,8 @@ class SearchEngineSupportMixin:
             "bm25_seconds": 0.0,
             "embedding_model_metrics": {},
             "reranked": [],
+            "supplemental_scores": cached.get("supplemental_scores", {}),
+            "best_score": cached.get("best_score", 0.0),
             "reranker_load_seconds": 0.0,
             "reranker_seconds": 0.0,
             "reranker_provider": cached.get("reranker_provider", "cache"),
@@ -380,6 +382,8 @@ class SearchEngineSupportMixin:
                 str(product_id) for product_id in result.get("related_product_ids", [])
             ],
             "reranker_provider": result.get("reranker_provider", "none"),
+            "supplemental_scores": result.get("supplemental_scores", {}),
+            "best_score": result.get("best_score", 0.0),
         }
         self.shared_plan_cache.set_json(
             self._cache_namespace("search_result"),

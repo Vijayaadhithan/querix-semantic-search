@@ -517,6 +517,7 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
         ranking_window: int | None = None,
         hydrate_products: bool = True,
         speculative_embedding_future=None,
+        supplemental_documents: dict[str, str] | None = None,
     ) -> dict:
         if limit is not None and limit <= 0:
             raise ValueError("Search limit must be greater than zero.")
@@ -550,8 +551,16 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             len(query),
             limit if limit is not None else "default",
         )
+        # Keep cached scores tied to the exact current documents, including
+        # edits and expiry. Do not put their text into the cache payload.
+        cache_query = query
+        if supplemental_documents:
+            digest = hashlib.sha256(
+                json.dumps(supplemental_documents, sort_keys=True).encode()
+            ).hexdigest()
+            cache_query = f"{query}\0supplemental:{digest}"
         cached_result = self._cached_search_result(
-            query,
+            cache_query,
             limit,
             trace_id,
             resolved_filters,
@@ -595,7 +604,7 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             result["result_cache_seconds"] = 0.0
             result["trace_id"] = trace_id
             self._cache_search_result(
-                query,
+                cache_query,
                 limit,
                 result,
                 resolved_filters,
@@ -645,6 +654,7 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
                     candidates,
                     planned["query_plan"],
                     top_k=primary_limit,
+                    supplemental_documents=supplemental_documents,
                     trace_id=trace_id,
                 )
             except Exception as exc:
@@ -757,6 +767,8 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             **retrieved,
             "trace_id": trace_id,
             "reranked": ranked["results"],
+            "supplemental_scores": ranked.get("supplemental_scores", {}),
+            "best_score": ranked.get("best_score", 0.0),
             "reranker_load_seconds": ranked["load_seconds"],
             "reranker_seconds": ranked["seconds"],
             "reranker_provider": ranked["provider"],
@@ -773,7 +785,7 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             "result_cache_seconds": 0.0,
         }
         self._cache_search_result(
-            query,
+            cache_query,
             limit,
             result,
             resolved_filters,
