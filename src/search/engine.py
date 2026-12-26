@@ -560,6 +560,8 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             hydrate_products,
         )
         if cached_result is not None:
+            if speculative_embedding_future is not None:
+                speculative_embedding_future.cancel()
             cached_result["trace_id"] = trace_id
             LOGGER.info(
                 "[search:%s] step=search status=complete "
@@ -569,13 +571,14 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
                 (time.perf_counter() - started) * 1000,
             )
             return cached_result
-        if speculative_embedding_future is None and planned_result is None:
-            speculative_embedding_future = self.start_speculative_embedding(query)
-        planned = (
-            deepcopy(planned_result)
-            if planned_result is not None
-            else self.plan(query, trace_id=trace_id)
-        )
+        if planned_result is not None:
+            planned = deepcopy(planned_result)
+        elif speculative_embedding_future is None:
+            planned, speculative_embedding_future = self.plan_for_search(
+                query, trace_id
+            )
+        else:
+            planned = self.plan(query, trace_id=trace_id)
         if resolved_filters is not None:
             planned["resolved_filters"] = deepcopy(resolved_filters)
         if planned["query_plan"].get("execution_path") == "deterministic_filter":

@@ -147,6 +147,9 @@ docker compose exec -T api python scripts/warm_search_paths.py \
   --company "$COMPANY_ID" \
   --candidates 800
 
+# A cold payload cache affects latency only. Keep successful jobs successful.
+bash scripts/warm_city_payloads.sh "$COMPANY_ID" || \
+  echo "Warning: city payload warm-up failed for ${COMPANY_ID}." >&2
 docker compose ps
 docker compose logs --tail=100 api analytics-api
 echo "Deployment complete: revision ${revision} is ready."

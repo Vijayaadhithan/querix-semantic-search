@@ -217,9 +217,20 @@ class PgVectorCollection:
                 index_row = cursor.fetchone()
                 city_blocks = 0
                 if projection := getattr(self, "_city_embeddings_sql", None):
+                    # Ranking scans the city key, then looks up winning IDs
+                    # through the source primary key. Heap warm-up skips both.
                     cursor.execute(
-                        "SELECT pg_prewarm(%s::regclass, %s) AS blocks",
-                        (projection, normalized_mode),
+                        """
+                        SELECT sum(pg_prewarm(rel, %s)) AS blocks
+                        FROM (
+                            SELECT %s::regclass AS rel
+                            UNION ALL
+                            SELECT indexrelid::regclass FROM pg_index
+                            WHERE indrelid IN (%s::regclass, %s::regclass)
+                              AND indisprimary AND indisvalid
+                        ) relations
+                        """,
+                        (normalized_mode, projection, projection, self._qualified()),
                     )
                     city_blocks += int(cursor.fetchone()["blocks"] or 0)
                 if self._city_membership_sql:

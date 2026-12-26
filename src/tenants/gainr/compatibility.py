@@ -225,9 +225,11 @@ class GainrCompatibilityService:
     def _effective_plan(
         self,
         request: GainrFilterResultRequest,
+        planned: dict | None = None,
     ) -> tuple[dict, dict, dict]:
         if request.searchTerm:
-            planned = self.engine.plan(request.searchTerm)
+            if planned is None:
+                planned = self.engine.plan(request.searchTerm)
         else:
             planned = {
                 "query_plan": {
@@ -367,17 +369,11 @@ class GainrCompatibilityService:
                     _request_started=request_started,
                 )
         planning_started = time.perf_counter()
-        speculative_starter = getattr(
-            self.engine,
-            "start_speculative_embedding",
-            None,
-        )
-        speculative_embedding_future = (
-            speculative_starter(request.searchTerm)
-            if request.searchTerm and speculative_starter is not None
-            else None
-        )
-        planned, effective, meta = self._effective_plan(request)
+        plan_for_search = getattr(self.engine, "plan_for_search", None)
+        planned = speculative_embedding_future = None
+        if request.searchTerm and plan_for_search is not None:
+            planned, speculative_embedding_future = plan_for_search(request.searchTerm)
+        planned, effective, meta = self._effective_plan(request, planned)
         explicit_sort_order = {
             1: "price_asc",
             2: "price_desc",

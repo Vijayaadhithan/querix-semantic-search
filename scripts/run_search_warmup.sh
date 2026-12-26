@@ -32,3 +32,7 @@ echo "Starting search-path warm-up for ${COMPANY_ID} at $(date --iso-8601=second
 docker compose exec -T api python scripts/warm_search_paths.py \
   --company "$COMPANY_ID" \
   --candidates "$WARMUP_CANDIDATES"
+
+# A cold payload cache affects latency only. Keep successful jobs successful.
+bash scripts/warm_city_payloads.sh "$COMPANY_ID" || \
+  echo "Warning: city payload warm-up failed for ${COMPANY_ID}." >&2

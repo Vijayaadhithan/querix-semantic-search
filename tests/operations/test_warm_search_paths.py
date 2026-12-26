@@ -1,4 +1,5 @@
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -56,3 +57,56 @@ def test_prewarm_file_rejects_invalid_chunk_size(tmp_path):
 
     with pytest.raises(ValueError, match="chunk_size"):
         prewarm_file(path, chunk_size=0)
+
+
+@pytest.mark.parametrize(
+    "company,enabled,relation,expected_calls,ok",
+    [
+        ("other", "1", "", 0, True),
+        ("gainr", "0", "", 0, True),
+        ("gainr", "1", "", 1, True),
+        ("gainr", "1", "public.gainr_search_vectors", 2, True),
+        ("gainr", "1", "public.gainr_search_vectors__b", 2, True),
+        ("gainr", "1", "public.unrelated", 1, False),
+    ],
+)
+def test_city_payload_warmup_is_scoped_and_read_only(
+    tmp_path, company, enabled, relation, expected_calls, ok
+):
+    docker = tmp_path / "docker"
+    docker.write_text(
+        """#!/usr/bin/env bash
+echo "$4 ${!#}" >> "$TEST_DIR/calls"
+if [[ "$4" == api ]]; then
+    cat > "$TEST_DIR/resolver"
+    echo "$RELATION"
+elif [[ "$4" == pgvector ]]; then
+    cat > "$TEST_DIR/sql"
+else
+    exit 1
+fi
+"""
+    )
+    docker.chmod(0o700)
+    result = subprocess.run(
+        ["bash", "scripts/warm_city_payloads.sh", company],
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "RELATION": relation,
+            "WARM_CITY_PAYLOADS": enabled,
+            "TEST_DIR": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == ok
+    calls = tmp_path / "calls"
+    lines = calls.read_text().splitlines() if calls.exists() else []
+    assert len(lines) == expected_calls
+    if expected_calls == 2:
+        assert lines[-1].endswith(f"pgvector {relation}")
+        sql = (tmp_path / "sql").read_text()
+        assert "BEGIN READ ONLY" in sql
+        assert "statement_timeout" in sql
+        assert "bytes <= 1536 * 1024 * 1024" in sql
+        assert "public.pg_prewarm(oid, 'read')" in sql

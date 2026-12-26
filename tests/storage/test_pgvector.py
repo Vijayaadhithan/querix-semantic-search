@@ -23,6 +23,10 @@ def test_pgvector_prewarm_reads_hnsw_index(monkeypatch):
                 {"relation_bytes": 512, "blocks": 4},
                 {"relation_bytes": 1024, "blocks": 8},
                 {"blocks": 3},
+                {"relation_bytes": 512, "blocks": 4},
+                {"relation_bytes": 1024, "blocks": 8},
+                {"blocks": 12},
+                {"blocks": 3},
             ]
         )
 
@@ -109,6 +113,13 @@ def test_pgvector_prewarm_reads_hnsw_index(monkeypatch):
         "tenant.gainr_vectors_embedding_hnsw",
         "buffer",
     )
+
+    projection = '"tenant"."gainr_vectors_city_embeddings"'
+    collection._city_embeddings_sql = projection
+    assert collection.prewarm_hnsw_index(mode="buffer")["city_blocks"] == 15
+    sql, args = statements[-2]
+    assert "indisprimary AND indisvalid" in sql
+    assert args == ("buffer", projection, projection, '"tenant"."gainr_vectors"')
 
 
 def test_pgvector_prewarm_rejects_unknown_mode():

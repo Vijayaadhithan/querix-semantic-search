@@ -61,4 +61,7 @@ docker compose run --rm --no-deps --name "$CONTAINER_NAME" ingestion \
   --embed-batch-size "$EMBED_BATCH_SIZE" \
   --overlap-floor "$RETRIEVAL_OVERLAP_FLOOR"
 curl -fsS http://127.0.0.1:8000/api/v1/ready >/dev/null
+# A cold payload cache affects latency only. Keep successful jobs successful.
+bash scripts/warm_city_payloads.sh "$COMPANY_ID" || \
+  echo "Warning: city payload warm-up failed for ${COMPANY_ID}." >&2
 echo "Shadow ingestion, validation, pre-promotion warm-up, and hot activation completed."

@@ -4,6 +4,7 @@ import logging
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from copy import deepcopy
 
@@ -96,11 +97,7 @@ class SearchEngineSupportMixin:
                 "seconds": time.perf_counter() - started,
             }
 
-        # Deterministic and direct-semantic planning normally resolves in less
-        # than 25 ms.  Give those paths a short cancellation window so a
-        # deterministic request does not consume local embedding capacity it
-        # will never use.  Full semantic planning still overlaps almost all of
-        # the embedding work with the hosted planner call.
+        # Allow a short cancellation window for very fast planner responses.
         result_future = Future()
 
         def transfer_result(inner_future):
@@ -449,7 +446,31 @@ class SearchEngineSupportMixin:
                 QUERY_PLAN_CACHE_TTL_SECONDS,
             )
 
-    def plan(self, query: str, trace_id: str = "-") -> dict:
+    def plan_for_search(
+        self, query: str, trace_id: str = "-"
+    ) -> tuple[dict, Future | None]:
+        """Overlap embedding only with a hosted planner call on a plan miss."""
+        future = None
+
+        def prefetch():
+            nonlocal future
+            future = self.start_speculative_embedding(query)
+
+        try:
+            planned = self.plan(query, trace_id, on_hosted_plan=prefetch)
+        except BaseException:
+            if future is not None:
+                future.cancel()
+            raise
+        return planned, future
+
+    def plan(
+        self,
+        query: str,
+        trace_id: str = "-",
+        *,
+        on_hosted_plan: Callable[[], None] | None = None,
+    ) -> dict:
         started = time.perf_counter()
         LOGGER.debug(
             "[search:%s] step=plan status=start query_chars=%d models=%s",
@@ -505,6 +526,8 @@ class SearchEngineSupportMixin:
                 self.search_policy,
             )
         if query_plan is None:
+            if self.planner_enabled and on_hosted_plan is not None:
+                on_hosted_plan()
             query_plan = (
                 _engine_dependency(
                     "extract_query_plan",

@@ -712,8 +712,9 @@ def test_engine_direct_semantic_route_skips_query_provider(tmp_path):
         query_provider=provider,
     )
 
-    result = engine.plan("outdoor bike")
+    result, pending = engine.plan_for_search("outdoor bike")
 
+    assert pending is None
     assert result["query_plan"]["execution_path"] == "direct_semantic"
     assert result["query_plan"]["route_reason"] == "objective_catalog_phrase"
     assert result["query_model_metrics"] == {}
@@ -2208,6 +2209,63 @@ def test_simple_query_skips_model_retrieval_and_reranking(tmp_path, monkeypatch)
         "filtered",
     ]
     index.close()
+
+
+def test_only_fresh_hosted_planning_schedules_an_embedding(tmp_path, monkeypatch):
+    index = build_index(tmp_path / "hosted-prefetch.sqlite3")
+    provider = CountingQueryProvider()
+    engine = ProductSearchEngine(
+        collection=FakeCollection(),
+        bm25_index=index,
+        query_provider=provider,
+        direct_semantic_fast_path=False,
+        shared_plan_cache=DictSharedCache(),
+    )
+    pending = Future()
+    starts = []
+
+    def prefetch(query):
+        starts.append((query, provider.calls))
+        return pending
+
+    monkeypatch.setattr(engine, "start_speculative_embedding", prefetch)
+    try:
+        deterministic, future = engine.plan_for_search("bike")
+        assert deterministic["query_plan"]["execution_path"] == "deterministic_filter"
+        assert future is None
+        first, future = engine.plan_for_search("red bike")
+        assert future is pending
+        assert first["plan_cache_hit"] is False
+        # A memory hit and a Redis hit both skip the timer, even if the
+        # eventual result cache lookup or live product hydration is slow.
+        for _ in range(2):
+            cached, future = engine.plan_for_search("red bike")
+            assert cached["plan_cache_hit"] is True
+            assert future is None
+            engine._query_plan_cache.clear()
+        assert starts == [("red bike", 0)]
+        assert provider.calls == 1
+    finally:
+        engine.close()
+        index.close()
+
+
+def test_result_cache_cancels_pending_embedding(tmp_path, monkeypatch):
+    index = build_index(tmp_path / "result-prefetch.sqlite3")
+    engine = ProductSearchEngine(collection=FakeCollection(), bm25_index=index)
+    pending = Future()
+    monkeypatch.setattr(
+        engine,
+        "_cached_search_result",
+        lambda *_args: {"result_cache_hit": True, "products": []},
+    )
+    try:
+        result = engine.search("red bike", speculative_embedding_future=pending)
+        assert result["result_cache_hit"]
+        assert pending.cancelled()
+    finally:
+        engine.close()
+        index.close()
 
 
 def test_speculative_embedding_is_reused_only_for_exact_semantic_query(

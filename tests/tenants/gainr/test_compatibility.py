@@ -242,6 +242,23 @@ class CaptureAnalyticsStore:
         pass
 
 
+def test_gainr_cached_plan_does_not_launch_speculative_work(tmp_path):
+    adapter, engine, _ = service(tmp_path)
+    request = adapter.parse_filter_result(
+        {"searchTerm": "red bike", "filter": {"city_id": 129}, "page": 1}
+    )
+    cached = engine.plan(request.searchTerm)
+    cached["plan_cache_hit"] = True
+    engine.plan_for_search = lambda query: (cached, None)
+    engine.start_speculative_embedding = lambda query: pytest.fail("unexpected embed")
+    engine.plan = lambda query: pytest.fail("unexpected replan")
+    adapter.filter_results(request)
+    kwargs = engine.calls[0][2]
+    assert kwargs["planned_result"]["plan_cache_hit"]
+    assert kwargs["resolved_filters"]["categorical"]["city_id"] == 129
+    assert "speculative_embedding_future" not in kwargs
+
+
 def test_explicit_filters_override_only_matching_auto_filters(tmp_path):
     adapter, engine, repository = service(tmp_path)
     request = adapter.parse_filter_result(

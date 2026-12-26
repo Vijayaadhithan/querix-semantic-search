@@ -210,11 +210,31 @@ For a tenant configured with `prewarm_mode: buffer`, startup, the 30-minute
 warm-up, and the post-ingestion warm-up load the vector heap and HNSW index
 into PostgreSQL's fixed buffer pool. When a synchronized city lookup is available,
 the same pass warms its heap, primary key and the vector table's city expression
-index. Check `city_blocks` in startup and warm-up logs. Zero indicates that no
-city blocks were warmed. These pages can be evicted under load. The warm-up
-does not load the entire out-of-line metadata and embedding store. Do
-not change the prewarm mode, `shared_buffers`, or the container memory limit
-without comparing filtered semantic latency and peak host/cgroup memory.
+index. With inline city ranking enabled, this also warms the city vector heap
+and both primary keys used to rank and fetch the winners. Check `city_blocks`
+in startup and warm-up logs.
+
+For Gainr, the scheduled warm-up, successful shadow promotion and deployment
+scripts then run `scripts/warm_city_payloads.sh`. The helper resolves the active
+slot under the existing job locks. It warms the vector table's out-of-line
+storage (TOAST) and its index in the reclaimable filesystem cache using
+`pg_prewarm` in read mode. This reduces random reads of the winning documents
+and metadata. It uses a read-only transaction inside the pgvector container.
+The search role keeps its existing permissions.
+
+Check `payload_size`, `payload_blocks` and elapsed time in the job logs.
+The helper skips payloads above 1,536 MiB and limits the read to 60 seconds.
+A warm-up failure logs a warning and leaves the serving generation unchanged.
+These pages can be evicted under memory pressure. Compare fresh
+`exact_city_inline` database timings, cgroup memory events and host available
+memory across a full refresh cycle. Set `WARM_CITY_PAYLOADS=0` in the job
+environment to skip this extra read.
+
+Search requests start a speculative embedding only when a plan cache miss
+requires hosted planning. Cached plans and both local routes can check the
+result cache without starting Ollama. A semantic result miss still embeds
+the final query. A result hit cancels any pending speculation. Already
+running provider work can still finish.
 
 `vector_eligible=1001 vector_eligible_capped=True` means the bounded
 eligibility probe found more than the default 1,000-row exact-ranking threshold;
