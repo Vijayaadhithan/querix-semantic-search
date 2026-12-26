@@ -3241,3 +3241,152 @@ def test_semantic_tail_can_require_an_explicit_category(tmp_path):
         {"categorical": {"subcategory_name": "Bike"}}
     )
     index.close()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "enaku odambu valiku",
+        "enaku odambu valikuthu",
+        "odambu valikuthu",
+        "ENAKKU UDAMBU VALIKKUTHU!",
+        "enakku udampu valikkudhu",
+        "எனக்கு உடம்பு வலிக்குது",
+        "உடல் வலி",
+        "body pain",
+        "body ache",
+    ],
+)
+def test_gainr_body_pain_uses_reviewed_plan_without_model(tmp_path, query):
+    index = build_index(tmp_path / "pain.sqlite3")
+    provider = CountingQueryProvider()
+    engine = ProductSearchEngine(
+        collection=FakeCollection(),
+        bm25_index=index,
+        query_provider=provider,
+        direct_semantic_fast_path=True,
+        search_policy=GainrSearchPolicy(),
+    )
+    try:
+        first, future = engine.plan_for_search(query)
+        second = engine.plan(query)
+        plan = first["query_plan"]
+        assert plan["execution_path"] == "direct_semantic"
+        assert plan["route_reason"] == "gainr_body_pain"
+        assert plan["target_ad_type"] == "offer"
+        assert "body pain" in plan["semantic_query"]
+        assert "physiotherapist" in plan["keyword_query"]
+        assert not first["resolved_filters"]["categorical"]
+        assert plan["ranking_query"] == plan["semantic_query"]
+        assert plan["ranked_only"]
+        assert provider.calls == 0 and future is None
+        assert second["query_plan"] == plan
+    finally:
+        engine.close()
+        index.close()
+
+
+def test_gainr_body_pain_does_not_capture_other_intents():
+    policy = GainrSearchPolicy()
+    for q in (
+        "indoor plants",
+        "body paint",
+        "odambu",
+        "massage gun for body pain",
+        "body pain relief oil",
+        "body pain under 500",
+        "physiotherapist",
+        "I offer body pain therapy",
+        "எனக்கு உடம்பு வலிக்குது மருத்துவர்",
+    ):
+        assert policy.trusted_semantic_plan(q) is None
+    assert (
+        policy.normalize_query("odambu valikuthu in Chennai") == "body pain in Chennai"
+    )
+    assert (
+        search_engine.DEFAULT_SEARCH_POLICY.trusted_semantic_plan("body pain") is None
+    )
+
+
+def test_gainr_pain_filters_before_ranking_and_never_pads(tmp_path, monkeypatch):
+    policy = GainrSearchPolicy()
+    index = build_index(tmp_path / "pain.sqlite3")
+    engine = ProductSearchEngine(
+        collection=FakeCollection(),
+        bm25_index=index,
+        search_policy=policy,
+        direct_semantic_fast_path=True,
+        semantic_related_tail_enabled=True,
+    )
+    try:
+        planned = engine.plan("enaku odambu valikuthu")
+
+        def item(i, child, title):
+            return {
+                "id": str(i),
+                "text": title,
+                "metadata": {
+                    "source_type": "mysql",
+                    "source_table": engine.search_table,
+                    engine.search_id_column: i,
+                    "subcategory_name": child,
+                    "title": title,
+                    "description": "body pain",
+                },
+            }
+
+        good = [
+            item(1, "Physiotherapist", "In-home Physiotherapist"),
+            item(2, "Therapist", "Body Pain Therapist for Hourly Hire"),
+        ]
+        bad = [
+            item(3, "Plant", "Indoor Plant"),
+            item(4, "Maid", "House Maid"),
+            item(5, "Therapist", "Speech Therapist"),
+            item(6, "Dog", "Doberman"),
+            item(7, "Massage Therapist", "General Massage Therapist"),
+        ]
+        assert policy.adjust_candidates(planned["query_plan"], bad + good) == good
+        assert policy.adjust_candidates(planned["query_plan"], bad) == []
+        assert policy.adjust_candidates({}, bad) == bad
+        monkeypatch.setattr(
+            engine,
+            "retrieve",
+            lambda *a, **kw: {
+                "vector_results": [],
+                "bm25_results": [],
+                "candidates": good,
+                "hybrid_tail_candidates": bad,
+                "vector_seconds": 0,
+                "bm25_seconds": 0,
+                "embedding_model_metrics": {},
+            },
+        )
+        monkeypatch.setattr(
+            engine,
+            "rank",
+            lambda *a, **kw: {
+                "results": good,
+                "load_seconds": 0,
+                "seconds": 0,
+                "provider": "test",
+                "attempts": [],
+            },
+        )
+        monkeypatch.setattr(
+            search_engine,
+            "related_tail_product_ids",
+            lambda *a, **kw: pytest.fail("unexpected catalogue expansion"),
+        )
+        result = engine.search(
+            "enaku odambu valikuthu",
+            limit=20,
+            planned_result=planned,
+            resolved_filters={"categorical": {"city_id": 129}},
+            hydrate_products=False,
+        )
+        assert result["product_ids"] == [1, 2]
+        assert result["resolved_filters"]["categorical"] == {"city_id": 129}
+    finally:
+        engine.close()
+        index.close()

@@ -68,6 +68,8 @@ class SearchPolicy(Protocol):
 
     def allows_decisive_marketplace_direct_semantic(self, query: str) -> bool: ...
 
+    def trusted_semantic_plan(self, query: str) -> dict | None: ...
+
     def requires_hosted_planner(self, query: str) -> bool: ...
 
     def adjust_candidates(
@@ -136,6 +138,10 @@ class DefaultSearchPolicy:
 
     def allows_decisive_marketplace_direct_semantic(self, query: str) -> bool:
         return False
+
+    def trusted_semantic_plan(self, query: str) -> dict | None:
+        """Return a complete plan only for a reviewed, whole-query intent."""
+        return None
 
     def requires_hosted_planner(self, query: str) -> bool:
         return False

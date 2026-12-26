@@ -139,6 +139,10 @@ def direct_semantic_query_plan(
     search_policy: SearchPolicy = DEFAULT_SEARCH_POLICY,
 ) -> tuple[dict | None, str]:
     """Route only high-confidence objective catalog phrases around the LLM."""
+    trusted = search_policy.trusted_semantic_plan(query)
+    if trusted is not None:
+        return trusted, trusted["route_reason"]
+
     analysis = query_analysis(
         query,
         value_index,

@@ -195,6 +195,13 @@ uncertainty goes to the hosted planner because an unnecessary LLM call costs
 latency, while an incorrect bypass can cost relevance. Set
 `QUERY_DIRECT_SEMANTIC_FAST_PATH=false` for an immediate configuration rollback.
 
+Gainr handles reviewed, standalone body-pain phrases in English, Tamil and
+romanized Tamil through a direct semantic plan. The same normalized intent
+drives retrieval and ranking. Only physiotherapy and explicitly pain-related
+therapist listings qualify. This path skips unranked catalogue expansion.
+Additional terms such as a named product or a price go through normal planning.
+Change the Gainr policy cache version when changing this interpretation.
+
 Set `storage.pgvector.prewarm_on_startup: true` for a tenant to synchronously
 warm its HNSW index before the API reports ready. `prewarm_mode: read` targets
 the host filesystem cache; `prewarm_mode: buffer` targets PostgreSQL shared
@@ -221,6 +228,13 @@ storage (TOAST) and its index in the reclaimable filesystem cache using
 `pg_prewarm` in read mode. This reduces random reads of the winning documents
 and metadata. It uses a read-only transaction inside the pgvector container.
 The search role keeps its existing permissions.
+
+A second read-only transaction exercises the actual city cosine ranking and
+top-100 sort using one stored vector. It scans up to 64 cities with 500 to
+30,000 vectors each and has a 30-second timeout. It runs one query without
+parallel workers and calls no external models. Check `warmed_cities`,
+`city_vectors` and `ranked_ids` in the job logs. Smaller cities and compound
+filters continue to use their normal retrieval paths.
 
 Check `payload_size`, `payload_blocks` and elapsed time in the job logs.
 The helper skips payloads above 1,536 MiB and limits the read to 60 seconds.

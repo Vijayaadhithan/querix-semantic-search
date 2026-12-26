@@ -685,8 +685,9 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             bm25_index=self.bm25_index,
             type_fetcher=self._fetch_product_types,
             tail_lookup=related_tail_product_ids,
-            tail_allowed=self._semantic_related_tail_allowed(
-                planned["resolved_filters"]
+            tail_allowed=(
+                not planned["query_plan"].get("ranked_only")
+                and self._semantic_related_tail_allowed(planned["resolved_filters"])
             ),
         )
         LOGGER.debug(

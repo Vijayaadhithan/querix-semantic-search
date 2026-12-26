@@ -1,6 +1,7 @@
 import re
 
 from search.planner_catalog import (
+    default_query_plan,
     normalize_filter_value,
     normalize_transliterated_query,
 )
@@ -11,6 +12,7 @@ from tenants.gainr.policy_rules import (
     _AUTOMOTIVE_MECHANIC_PATTERN,
     _BABY_PHOTOGRAPHER_PATTERN,
     _BIRIYANI_MASTER_PATTERN,
+    _BODY_PAIN_PHRASE,
     _CARGO_INTENT_TERMS,
     _CARGO_VEHICLE_TERMS,
     _CATEGORY_INTENT_RULES,
@@ -98,7 +100,21 @@ def _candidate_text(candidate: dict) -> str:
 class GainrSearchPolicy(MarketplaceSearchPolicy):
     """Gainr marketplace interpretation without coupling it to the engine."""
 
-    cache_key = "gainr-marketplace-v14"
+    cache_key = "gainr-marketplace-v15"
+
+    def trusted_semantic_plan(self, query: str) -> dict | None:
+        # Do not swallow product names, explicit services, price or other
+        # qualifiers. Longer requests use normal planning with a language hint.
+        if not _BODY_PAIN_PHRASE.fullmatch(query.strip().rstrip("?!.,…").strip()):
+            return None
+        return {
+            **default_query_plan("body pain therapist and physiotherapy services"),
+            "keyword_query": "body pain therapist physiotherapist physiotherapy",
+            "execution_path": "direct_semantic",
+            "route_reason": "gainr_body_pain",
+            "ranking_query": "body pain therapist and physiotherapy services",
+            "ranked_only": True,
+        }
 
     def normalize_query(
         self,
@@ -405,6 +421,21 @@ class GainrSearchPolicy(MarketplaceSearchPolicy):
         query_plan: dict,
         candidates: list[dict],
     ) -> list[dict]:
+        if query_plan.get("route_reason") == "gainr_body_pain":
+            # Therapist also contains speech, respiratory and other services.
+            # Match the listing title there, never free text in a description.
+            def relevant(candidate):
+                metadata = candidate.get("metadata") or {}
+                child = str(metadata.get("subcategory_name") or "").casefold()
+                if child == "physiotherapist":
+                    return True
+                title = metadata.get("content_title") or metadata.get("title") or ""
+                return child in {"therapist", "massage therapist"} and bool(
+                    re.search(r"\b(?:pain|physiotherap\w*)\b", str(title), re.I)
+                )
+
+            return [item for item in candidates if relevant(item)]
+
         cargo_transport = _cargo_transport_intent(query_plan)
         if not cargo_transport and not _vehicle_travel_intent(query_plan):
             return candidates

@@ -54,4 +54,39 @@ SELECT pg_size_pretty(bytes) AS payload_size,
        ELSE 0 END AS payload_blocks
 FROM sizes;
 COMMIT;
+
+-- Loading relation blocks does not exercise cosine distance or top-N sorting.
+-- Keep the same index access and ordering as the live single-city path.
+-- Both identifiers come exclusively from the allow-listed source above.
+\set cities :source '_city_membership'
+\set vectors :source '_city_embeddings'
+BEGIN READ ONLY;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL lock_timeout = '500ms';
+SET LOCAL statement_timeout = '30s';
+SET LOCAL max_parallel_workers_per_gather = 0;
+WITH largest AS MATERIALIZED (
+    SELECT city_id, count(*) AS n
+    FROM :cities
+    GROUP BY city_id
+    HAVING count(*) BETWEEN 500 AND 30000
+    ORDER BY n DESC, city_id
+    LIMIT 64
+), seed AS MATERIALIZED (
+    SELECT embedding FROM :vectors LIMIT 1
+)
+SELECT count(*) AS warmed_cities, sum(n) AS city_vectors,
+       sum(winners) AS ranked_ids
+FROM largest AS c
+CROSS JOIN LATERAL (
+    SELECT count(*) AS winners
+    FROM (
+        SELECT id
+        FROM :vectors
+        WHERE city_id = c.city_id
+        ORDER BY embedding OPERATOR(public.<=>) (SELECT embedding FROM seed), id
+        LIMIT 100
+    ) AS ranked
+) AS probe;
+COMMIT;
 SQL

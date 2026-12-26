@@ -21,7 +21,17 @@ _GAINR_USER_GENDER_PATTERNS = {
     ),
 }
 
+# Match the body and pain together. A bare "vali" can have other meanings.
+_BODY_PAIN_PHRASE = re.compile(
+    r"(?<!\w)(?:(?:enak{1,2}u|எனக்கு)\s+)?"
+    r"(?:(?:[ou](?:d|th)am[bp]u|body)\s+"
+    r"(?:vali(?:k{1,2}(?:u|[ui]?(?:th|dh)u|irathu))?|pain|aches?)"
+    r"|உடம்பு\s+வலி(?:க்குது|க்கிறது|கிறது)?|உடல்\s+வலி)(?!\w)",
+    re.IGNORECASE,
+)
+
 _GAINR_TRANSLITERATED_QUERY_REWRITES = (
+    (_BODY_PAIN_PHRASE, "body pain"),
     (
         re.compile(
             r"(?<!\w)ve{1,2}t{1,2}u\s+ve(?:lai|la)\s*kaa?ri(?!\w)",

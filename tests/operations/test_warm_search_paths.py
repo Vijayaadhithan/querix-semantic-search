@@ -110,3 +110,12 @@ fi
         assert "statement_timeout" in sql
         assert "bytes <= 1536 * 1024 * 1024" in sql
         assert "public.pg_prewarm(oid, 'read')" in sql
+        assert sql.count("BEGIN READ ONLY") == 2
+        assert r"\set vectors :source '_city_embeddings'" in sql
+        assert r"\set cities :source '_city_membership'" in sql
+        assert "HAVING count(*) BETWEEN 500 AND 30000" in sql
+        assert "LIMIT 64" in sql
+        assert "WHERE city_id = c.city_id" in sql
+        assert "ORDER BY embedding OPERATOR(public.<=>)" in sql
+        assert "LIMIT 100" in sql
+        assert "statement_timeout = '30s'" in sql

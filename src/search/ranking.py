@@ -58,6 +58,8 @@ class SearchRankingMixin:
         trace_id: str = "-",
     ) -> dict:
         load_seconds = self.ensure_reranker()
+        if query_plan is not None:
+            query = query_plan.get("ranking_query") or query
         ranking_query = query
         if query_plan is not None:
             context = []
