@@ -551,22 +551,21 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             len(query),
             limit if limit is not None else "default",
         )
-        # Keep cached scores tied to the exact current documents, including
-        # edits and expiry. Do not put their text into the cache payload.
-        cache_query = query
-        if supplemental_documents:
-            digest = hashlib.sha256(
-                json.dumps(supplemental_documents, sort_keys=True).encode()
-            ).hexdigest()
-            cache_query = f"{query}\0supplemental:{digest}"
+        # The cached ranking is organic. Only reuse boost scores when every
+        # requested document is unchanged. Expired campaigns need no reranking.
+        supplemental_digests = {
+            key: hashlib.sha256(document.encode()).hexdigest()
+            for key, document in (supplemental_documents or {}).items()
+        }
         cached_result = self._cached_search_result(
-            cache_query,
+            query,
             limit,
             trace_id,
             resolved_filters,
             allowed_ad_types,
             ranking_window,
             hydrate_products,
+            supplemental_digests,
         )
         if cached_result is not None:
             if speculative_embedding_future is not None:
@@ -604,7 +603,7 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             result["result_cache_seconds"] = 0.0
             result["trace_id"] = trace_id
             self._cache_search_result(
-                cache_query,
+                query,
                 limit,
                 result,
                 resolved_filters,
@@ -785,11 +784,12 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             "result_cache_seconds": 0.0,
         }
         self._cache_search_result(
-            cache_query,
+            query,
             limit,
             result,
             resolved_filters,
             allowed_ad_types,
             ranking_window,
+            supplemental_digests,
         )
         return result

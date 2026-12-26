@@ -26,6 +26,7 @@ def get_tenant_vector_collection(
         typed_price_filters=storage.pgvector_typed_price_filters,
         use_city_membership=storage.pgvector_city_membership,
         city_inline_max_rows=storage.pgvector_city_inline_max_rows,
+        compound_inline=storage.pgvector_compound_inline,
         create=create,
     )
 

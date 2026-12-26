@@ -283,7 +283,13 @@ def load_storage_config(
             "city_inline_max_rows must be nonnegative and requires "
             "city_membership and at most 1536 vector dimensions when enabled"
         )
+    compound_inline = pgvector.get("compound_inline", False)
+    if not isinstance(compound_inline, bool) or (compound_inline and not inline_rows):
+        raise ValueError(
+            "compound_inline must be boolean and requires positive city_inline_max_rows"
+        )
     storage_config = TenantStorageConfig(
+        pgvector_compound_inline=compound_inline,
         bm25_path=_path(
             storage.get(
                 "bm25_path",

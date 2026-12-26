@@ -3454,8 +3454,21 @@ def test_supplemental_scores_do_not_take_organic_slots_or_leak_between_caches(
         assert result["best_score"] == 0.8
         assert list(map(str, result["product_ids"])) == ["1", "2"]
     assert not search({"3": "edited"})["result_cache_hit"]
-    assert not search({})["supplemental_scores"]
+    expired = search({})
+    assert expired["result_cache_hit"]
+    assert not expired["supplemental_scores"]
+    assert len(calls) == 2
+    assert not search({"4": "edited"})["result_cache_hit"]
     assert len(calls) == 3
+    assert len(engine.shared_plan_cache.values) == 1
+    assert "edited" not in str(engine.shared_plan_cache.values)
+    assert search({"4": "edited"})["supplemental_scores"] == {"4": 0.99}
+    # Only the remaining live campaign can reuse its own score.
+    assert not search({"4": "edited", "5": "car 1"})["result_cache_hit"]
+    subset = search({"5": "car 1"})
+    assert subset["result_cache_hit"]
+    assert subset["supplemental_scores"] == {"5": 0.8}
+    engine.close()
     index.close()
 
 

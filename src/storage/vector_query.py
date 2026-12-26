@@ -8,6 +8,8 @@ from typing import Any
 
 from storage.vector_filters import (
     _filter_uses_index,
+    _metadata_filter_sql,
+    supports_compound_filters,
 )
 
 
@@ -160,6 +162,7 @@ def _optimized_query_rows(
     city_membership_sql: str | None = None,
     city_embeddings_sql: str | None = None,
     city_inline_max_rows: int = 0,
+    compound_filters_sql: str | None = None,
     deadline: float | None = None,
     probe_where_clause: str | None = None,
     probe_filter_params: list[Any] | None = None,
@@ -185,6 +188,51 @@ def _optimized_query_rows(
                 or where["city_id"].keys() == {"$in"}
             )
         )
+        if (
+            not use_membership
+            and compound_filters_sql
+            and city_embeddings_sql
+            and city_inline_max_rows > 0
+            and where
+            and supports_compound_filters(where)
+        ):
+            predicate, params = _metadata_filter_sql(where, projected=True)
+            _set_statement_budget(cursor, deadline)
+            cursor.execute(
+                f"""
+                SELECT count(*) AS n, count(city_id) AS with_city FROM (
+                    SELECT city_id FROM {compound_filters_sql}
+                    WHERE {predicate} LIMIT %s
+                ) subset
+                """,
+                (*params, city_inline_max_rows + 1),
+            )
+            probe = cursor.fetchone()
+            if probe["n"] == probe["with_city"] and probe["n"] <= city_inline_max_rows:
+                # Keep the small lookup as the driving relation. OFFSET 0
+                # prevents a hash join scanning the entire vector heap.
+                # Materialize only winner IDs before reading source payloads.
+                _set_statement_budget(cursor, deadline)
+                cursor.execute(
+                    f"""
+                    WITH ranked AS MATERIALIZED (
+                        SELECT f.id, e.embedding <=> %s::vector AS distance
+                        FROM (SELECT city_id, id FROM {compound_filters_sql}
+                              WHERE {predicate}) AS f
+                        CROSS JOIN LATERAL (
+                            SELECT embedding FROM {city_embeddings_sql} AS c
+                            WHERE c.city_id = f.city_id AND c.id = f.id OFFSET 0
+                        ) AS e
+                        ORDER BY distance, f.id LIMIT %s
+                    )
+                    SELECT v.id, v.document, v.metadata, r.distance
+                    FROM ranked AS r JOIN {table_sql} AS v ON v.id = r.id
+                    {where_clause}
+                    ORDER BY r.distance, r.id
+                    """,
+                    (vector_literal, *params, n_results, *filter_params),
+                )
+                return cursor.fetchall(), "exact_compound_inline", probe["n"]
         # On broad cities a sequential scan detoasts thousands of metadata
         # values just to choose a ranking strategy. Scope the index preference
         # to this probe on the query's dedicated autocommit connection.

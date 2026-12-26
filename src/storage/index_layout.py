@@ -35,3 +35,11 @@ def shadow_bm25_path(base: Path) -> Path:
 
 def index_manifest_path(base: Path) -> Path:
     return base.parent / "index-generations.json"
+
+
+def compound_filters_table_name(table: str) -> str:
+    name = f"{table}_compound_filters"
+    if len(name.encode()) > 63:
+        digest = hashlib.sha256(name.encode()).hexdigest()
+        return f"vector_compound_filters_{digest[:32]}"
+    return name

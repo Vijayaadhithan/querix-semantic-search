@@ -123,11 +123,23 @@ buffer capacity when changing the catalog size or dimensions.
 Reopen the collection after backfill. Single-city searches up to the cap use
 `vector_strategy=exact_city_inline`. Compare their IDs and distances against
 exact cosine ranking with ID as the tie breaker. They can differ from the old
-approximate HNSW results. Larger cities retain `hnsw_city_membership`. Multi-city
-and compound filters keep their original predicates. If the projection or
-sync triggers are missing when opening a generation, search retains the old
-path. Set `city_inline_max_rows: 0` and recreate the API to revert just the
-inline ranking. The synchronized lookups can stay in place.
+approximate HNSW results. Larger cities retain `hnsw_city_membership`.
+
+With `compound_inline: true`, the same command builds a compact metadata
+lookup per generation. Insert, metadata update, delete and truncate triggers
+keep it synchronized. Startup warms its heap and indexes. The API probes
+the filtered count using text equality, membership and numeric fee bounds.
+For up to `city_inline_max_rows` matches with city IDs it ranks against
+the existing inline embeddings, fetches the winners and rechecks the source
+predicates. Look for `vector_strategy=exact_compound_inline` and compare top
+IDs and distances with exact cosine ranking on the source ordered by distance
+and ID. Approximate search may previously have produced different results.
+
+Oversized subsets, matches without a city, unsupported predicates and missing
+lookup tables or triggers at startup use the previous query path. Set
+`compound_inline: false` and recreate the API to roll back compound ranking.
+Also set `city_inline_max_rows: 0` to disable single-city inline ranking.
+The synchronized tables can remain installed.
 
 If a promoted generation later proves unsuitable, call
 `POST /api/v1/<tenant>/admin/rollback-index` with `X-Admin-Key`. The API opens
@@ -250,13 +262,21 @@ result cache without starting Ollama. A semantic result miss still embeds
 the final query. A result hit cancels any pending speculation. Already
 running provider work can still finish.
 
+The result cache stores organic IDs before live promotions. A query with the
+same filters, generation and ranking settings reuses those IDs when boosts
+expire. Only scores matching currently eligible IDs and document digests can
+be reused. A new or edited document triggers `reason=boost_changed` and fresh
+scoring. `reason=degraded` means retrieval or reranking failed and the result
+was excluded from the cache. Compare hit rates by route and repeat-query
+frequency within the 900-second TTL.
+
 `vector_eligible=1001 vector_eligible_capped=True` means the bounded
 eligibility probe found more than the default 1,000-row exact-ranking threshold;
 it does not mean the vector query fetched 1,001 payload rows. Gainr raises the
-threshold to 10,000 only when a structured `city_id` filter is present. This
+fallback threshold to 10,000 only when a structured `city_id` filter is present. This
 uses exact ranking for city subsets such as Mumbai, where filtered HNSW scans
 were slower in live measurements. Other filters retain the default threshold;
-broader city filters continue to use iterative filtered HNSW. The cutoff is
+broader filters outside the inline path use iterative filtered HNSW. The cutoff is
 tenant-scoped through `retrieval.city_vector_exact_filter_max_rows` and must be
 benchmarked against both filtered latency and candidate quality before change.
 A semantic engine log

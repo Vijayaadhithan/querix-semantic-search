@@ -36,7 +36,10 @@ def _has_rental_fee_range(where: dict[str, Any] | None) -> bool:
 
 
 def _metadata_filter_sql(
-    where: dict[str, Any] | None, *, typed_price_filters: bool = False
+    where: dict[str, Any] | None,
+    *,
+    typed_price_filters: bool = False,
+    projected: bool = False,
 ) -> tuple[str, list[Any]]:
     if not where:
         return "", []
@@ -45,7 +48,7 @@ def _metadata_filter_sql(
         params: list[Any] = []
         for child in where["$and"]:
             clause, child_params = _metadata_filter_sql(
-                child, typed_price_filters=typed_price_filters
+                child, typed_price_filters=typed_price_filters, projected=projected
             )
             if clause:
                 clauses.append(f"({clause})")
@@ -57,6 +60,11 @@ def _metadata_filter_sql(
         key_literal = _metadata_key_literal(str(key))
         json_expression = f"metadata ->> {key_literal}"
         column = TYPED_FILTER_COLUMNS.get(key) if typed_price_filters else None
+        if projected:
+            # SQL identifiers must come from this fixed allowlist only.
+            if key not in (*FILTER_INDEX_KEYS, "rental_fee"):
+                raise ValueError("Unknown projected filter")
+            column = key
         # Keep text equality and IN on the original JSON text for numeric fees.
         text_expression = column if column and key != "rental_fee" else json_expression
         if not isinstance(expected, dict):
@@ -160,6 +168,21 @@ def _rows_equivalent(
                 - float(optimized.get("distance", 0.0))
             )
             > 1e-9
+        ):
+            return False
+    return True
+
+
+def supports_compound_filters(where: dict[str, Any]) -> bool:
+    """Only text equality/membership and numeric fee ranges are projected."""
+    if "$and" in where:
+        return all(supports_compound_filters(child) for child in where["$and"])
+    for key, value in where.items():
+        if key == "rental_fee":
+            if not isinstance(value, dict) or not value.keys() <= {"$gte", "$lte"}:
+                return False
+        elif key not in FILTER_INDEX_KEYS or (
+            isinstance(value, dict) and value.keys() != {"$in"}
         ):
             return False
     return True

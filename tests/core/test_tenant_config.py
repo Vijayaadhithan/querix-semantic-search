@@ -480,6 +480,7 @@ def test_pgvector_profile_selects_pgvector_collection(
             typed_price_filters=False,
             use_city_membership=False,
             city_inline_max_rows=0,
+            compound_inline=False,
             create=False,
         ):
             captured.update(

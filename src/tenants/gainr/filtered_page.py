@@ -187,10 +187,13 @@ class GainrPageExecutor:
             )
             if matches:
                 LOGGER.info(
-                    "Gainr boosts candidates=%d promoted=%d lookup_ms=%.0f",
+                    "[search:%s] Gainr boosts candidates=%d promoted=%d "
+                    "lookup_ms=%.0f result_cache_hit=%s",
+                    result.get("trace_id", "-"),
                     len(matches),
                     len(promoted),
                     database_ms,
+                    bool(result.get("result_cache_hit")),
                 )
             trace_id = str(result.get("trace_id") or "-")
             if promoted or database_only_filters or not result.get("products"):

@@ -197,6 +197,8 @@ storage:
     # Only single-city searches with a synchronized inline vector table.
     # Set to 0 to restore the ordinary exact/HNSW cutoff.
     city_inline_max_rows: 30000
+    # Reuse these vectors for bounded filtered subsets after both lookups exist.
+    compound_inline: true
     # Block API readiness until the vector heap and HNSW index have been loaded
     # into PostgreSQL's fixed buffer pool. Broad HNSW queries otherwise pay
     # repeated buffer promotion costs after idle periods.

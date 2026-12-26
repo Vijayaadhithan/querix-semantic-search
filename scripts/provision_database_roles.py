@@ -18,7 +18,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from core.tenant_config import discover_tenant_profiles
 from scripts.render_service_env import MYSQL_WORKLOAD_CREDENTIAL_MODES
-from storage.index_layout import city_embeddings_table_name, city_membership_table_name
+from storage.index_layout import (
+    city_embeddings_table_name,
+    city_membership_table_name,
+    compound_filters_table_name,
+)
 from storage.mysql import (
     MySQLRuntimeConfig,
     mysql_connection,
@@ -354,6 +358,10 @@ def provision_postgres(profiles) -> None:
                     if profile.storage.pgvector_city_inline_max_rows:
                         lookup_tables.update(
                             city_embeddings_table_name(table) for table in candidates
+                        )
+                    if profile.storage.pgvector_compound_inline:
+                        lookup_tables.update(
+                            compound_filters_table_name(table) for table in candidates
                         )
                     cursor.execute(
                         """

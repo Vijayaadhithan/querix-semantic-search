@@ -12,6 +12,7 @@ from storage.pgvector import PgVectorCollection
 from storage.vector import get_tenant_vector_collection
 from storage.vector_city_embeddings import ensure_city_embeddings
 from storage.vector_city_membership import ensure_city_membership
+from storage.vector_compound_filters import ensure_compound_filters
 
 
 def main() -> None:
@@ -50,6 +51,8 @@ def main() -> None:
                 ensure_city_membership(config, table)
                 if storage.pgvector_city_inline_max_rows:
                     ensure_city_embeddings(config, table, storage.vector_dimensions)
+                if storage.pgvector_compound_inline:
+                    ensure_compound_filters(config, table)
                 print(f"Company {profile.company_id}: prepared city lookup on {table}")
         return
 

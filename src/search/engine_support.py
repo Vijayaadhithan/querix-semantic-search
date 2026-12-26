@@ -39,7 +39,7 @@ from search.planner import (
 from storage.database import fetch_product_types_by_ids, fetch_products_by_ids
 
 LOGGER = logging.getLogger("uvicorn.error")
-RESULT_CACHE_SCHEMA_VERSION = "v30"
+RESULT_CACHE_SCHEMA_VERSION = "v31"
 QUERY_PLAN_CACHE_SCHEMA_VERSION = "v21"
 SPECULATIVE_EMBEDDING_DELAY_SECONDS = 0.025
 
@@ -210,6 +210,8 @@ class SearchEngineSupportMixin:
             str(self.bm25_index.revision()),
             str(self.bm25_index.count()),
             str(getattr(self, "city_vector_exact_filter_max_rows", None)),
+            str(bool(getattr(self.collection, "_compound_filters_sql", None))),
+            str(getattr(self.collection, "city_inline_max_rows", 0)),
             str(limit),
             str(ranking_window),
             RERANK_MODEL,
@@ -242,6 +244,7 @@ class SearchEngineSupportMixin:
         allowed_ad_types: set[str] | None = None,
         ranking_window: int | None = None,
         hydrate_products: bool = True,
+        supplemental_digests: dict[str, str] | None = None,
     ) -> dict | None:
         if not RESULT_CACHE_ENABLED or self.shared_plan_cache is None:
             return None
@@ -281,6 +284,18 @@ class SearchEngineSupportMixin:
                 trace_id,
             )
             return None
+
+        stored = cached.get("supplemental_digests", {})
+        requested = supplemental_digests or {}
+        if any(stored.get(key) != digest for key, digest in requested.items()):
+            LOGGER.info(
+                "[search:%s] step=result_cache status=miss reason=boost_changed",
+                trace_id,
+            )
+            return None
+        scores = cached.get("supplemental_scores", {})
+        # A subset (including no boosts) may safely reuse organic IDs.
+        active_scores = {key: scores[key] for key in requested if key in scores}
 
         database_started = time.perf_counter()
         products = (
@@ -332,7 +347,7 @@ class SearchEngineSupportMixin:
             "bm25_seconds": 0.0,
             "embedding_model_metrics": {},
             "reranked": [],
-            "supplemental_scores": cached.get("supplemental_scores", {}),
+            "supplemental_scores": active_scores,
             "best_score": cached.get("best_score", 0.0),
             "reranker_load_seconds": 0.0,
             "reranker_seconds": 0.0,
@@ -356,6 +371,7 @@ class SearchEngineSupportMixin:
         resolved_filters: dict | None = None,
         allowed_ad_types: set[str] | None = None,
         ranking_window: int | None = None,
+        supplemental_digests: dict[str, str] | None = None,
     ) -> None:
         if (
             not RESULT_CACHE_ENABLED
@@ -364,6 +380,11 @@ class SearchEngineSupportMixin:
             or result.get("reranker_degraded")
             or result.get("retrieval_degraded")
         ):
+            if result.get("retrieval_degraded") or result.get("reranker_degraded"):
+                LOGGER.info(
+                    "[search:%s] step=result_cache status=skip reason=degraded",
+                    result.get("trace_id", "-"),
+                )
             return
         payload = {
             "query_plan": result["query_plan"],
@@ -383,6 +404,7 @@ class SearchEngineSupportMixin:
             ],
             "reranker_provider": result.get("reranker_provider", "none"),
             "supplemental_scores": result.get("supplemental_scores", {}),
+            "supplemental_digests": supplemental_digests or {},
             "best_score": result.get("best_score", 0.0),
         }
         self.shared_plan_cache.set_json(

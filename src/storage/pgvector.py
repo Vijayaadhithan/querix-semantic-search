@@ -26,6 +26,11 @@ from storage.vector_city_membership import (
     has_city_membership,
     prewarm_city_membership,
 )
+from storage.vector_compound_filters import (
+    compound_filters_table,
+    ensure_compound_filters,
+    has_compound_filters,
+)
 from storage.vector_filters import (
     FILTER_INDEX_KEYS,
     _filter_uses_index,
@@ -68,6 +73,7 @@ class PgVectorCollection:
         typed_price_filters: bool = False,
         use_city_membership: bool = False,
         city_inline_max_rows: int = 0,
+        compound_inline: bool = False,
         create: bool = False,
     ):
         self.config = config
@@ -87,6 +93,8 @@ class PgVectorCollection:
         self._typed_filter_columns_ready = False
         self.use_city_membership = use_city_membership
         self.city_inline_max_rows = city_inline_max_rows
+        self.compound_inline = compound_inline
+        self._compound_filters_sql: str | None = None
         self._city_embeddings_sql: str | None = None
         self._city_membership_sql: str | None = None
         self._query_state = threading.local()
@@ -123,7 +131,12 @@ class PgVectorCollection:
             has_membership = has_city_membership(cursor, table_sql, membership_sql)
             projection = city_embeddings_table(config, table)
             has_projection = has_city_embeddings(cursor, table_sql, projection)
+            filters = compound_filters_table(config, table)
+            has_filters = has_compound_filters(cursor, table_sql, filters)
             cursor.execute(f"DROP TABLE IF EXISTS {table_sql}")
+            if has_filters:
+                cursor.execute(f"DROP TABLE {filters}")
+                cursor.execute(f"DROP FUNCTION {filters}()")
             if has_projection:
                 cursor.execute(f"DROP TABLE {projection}")
                 cursor.execute(f"DROP FUNCTION {projection}()")
@@ -173,6 +186,7 @@ class PgVectorCollection:
             typed_price_filters=self.typed_price_filters,
             use_city_membership=self.use_city_membership,
             city_inline_max_rows=self.city_inline_max_rows,
+            compound_inline=self.compound_inline,
             create=True,
         )
         with postgres_connection(self.config) as connection:
@@ -233,6 +247,18 @@ class PgVectorCollection:
                         (normalized_mode, projection, projection, self._qualified()),
                     )
                     city_blocks += int(cursor.fetchone()["blocks"] or 0)
+                if filters := getattr(self, "_compound_filters_sql", None):
+                    cursor.execute(
+                        """
+                        SELECT sum(pg_prewarm(rel, %s)) AS blocks FROM (
+                            SELECT %s::regclass AS rel UNION ALL
+                            SELECT indexrelid::regclass FROM pg_index
+                            WHERE indrelid = %s::regclass AND indisvalid
+                        ) parts
+                        """,
+                        (normalized_mode, filters, filters),
+                    )
+                    city_blocks += int(cursor.fetchone()["blocks"] or 0)
                 if self._city_membership_sql:
                     city_blocks += prewarm_city_membership(
                         cursor,
@@ -281,6 +307,10 @@ class PgVectorCollection:
                                 cursor, self._qualified(), projection
                             ):
                                 self._city_embeddings_sql = projection
+                if self.compound_inline and self._city_embeddings_sql:
+                    filters = compound_filters_table(self.config, self.table)
+                    if has_compound_filters(cursor, self._qualified(), filters):
+                        self._compound_filters_sql = filters
                 if self.typed_price_filters:
                     self._typed_filter_columns_ready = has_typed_filter_columns(
                         cursor, self._qualified()
@@ -339,6 +369,12 @@ class PgVectorCollection:
                 self._city_embeddings_sql = city_embeddings_table(
                     self.config, self.table
                 )
+
+                if self.compound_inline:
+                    ensure_compound_filters(self.config, self.table)
+                    self._compound_filters_sql = compound_filters_table(
+                        self.config, self.table
+                    )
 
     _metadata_key_literal = staticmethod(_metadata_key_literal)
 
@@ -723,6 +759,7 @@ class PgVectorCollection:
                 city_membership_sql=self._city_membership_sql,
                 city_embeddings_sql=getattr(self, "_city_embeddings_sql", None),
                 city_inline_max_rows=getattr(self, "city_inline_max_rows", 0),
+                compound_filters_sql=getattr(self, "_compound_filters_sql", None),
                 deadline=deadline,
                 probe_where_clause=probe_where_clause,
                 probe_filter_params=probe_filter_params,
@@ -872,7 +909,7 @@ class PgVectorCollection:
             "eligible_rows_capped": bool(
                 eligible_rows is not None
                 and exact_filter_max_rows is not None
-                and strategy != "exact_city_inline"
+                and strategy not in {"exact_city_inline", "exact_compound_inline"}
                 and eligible_rows
                 == 1
                 + (

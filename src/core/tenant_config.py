@@ -26,6 +26,7 @@ from core.tenant_models import (
 from storage.index_layout import (
     city_embeddings_table_name,
     city_membership_table_name,
+    compound_filters_table_name,
     index_manifest_path,
     shadow_bm25_path,
     shadow_vector_table,
@@ -143,6 +144,13 @@ def validate_tenant_isolation(profiles: Iterable[TenantProfile]) -> None:
                     (*vector_prefix, city_embeddings_table_name(table)),
                     profile.company_id,
                     "city embeddings",
+                )
+
+            if profile.storage.pgvector_compound_inline:
+                claim_table(
+                    (*vector_prefix, compound_filters_table_name(table)),
+                    profile.company_id,
+                    "compound filters",
                 )
 
         base = profile.storage.bm25_path
