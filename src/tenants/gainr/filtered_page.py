@@ -22,6 +22,7 @@ LOGGER = logging.getLogger("uvicorn.error")
 @dataclass(frozen=True)
 class GainrSearchPage:
     rows: list[dict]
+    boosted_ids: set[str]
     total: int
     route: str
     usage: dict
@@ -137,8 +138,12 @@ class GainrPageExecutor:
         else:
             database_started = time.perf_counter()
             plan = planned["query_plan"]
+            boost_rows = self._boost_rows(request, boost_filters, allowed_ad_types)
+            # An active campaign can appear organically even when the query
+            # doesn't qualify it for promotion.
+            boosted_ids = {str(row["id"]) for row in boost_rows}
             matches = match_boosts(
-                self._boost_rows(request, boost_filters, allowed_ad_types),
+                boost_rows,
                 request.searchTerm,
                 plan,
                 effective,
@@ -259,8 +264,18 @@ class GainrPageExecutor:
                 ),
                 "plan_cache_hit": bool(planned.get("plan_cache_hit")),
             }
+        if request.filter.category_type == 3:
+            # The page SQL itself requires an active campaign.
+            boosted_ids = {str(row["id"]) for row in rows}
+        elif rows and boost_filters != effective:
+            # A city mentioned in the query narrows promotion only. Organic
+            # results from other cities still need their live campaign status.
+            started = time.perf_counter()
+            boosted_ids = boosted_ids | self.boosted_ids()
+            database_ms += (time.perf_counter() - started) * 1000
         return GainrSearchPage(
             rows=rows,
+            boosted_ids=boosted_ids,
             total=total,
             route=route,
             usage=usage,

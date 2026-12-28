@@ -48,7 +48,7 @@ def _user_payload(
     return user
 
 
-def _card(row: dict[str, Any]) -> dict[str, Any]:
+def _card(row: dict[str, Any], *, is_boosted: bool = False) -> dict[str, Any]:
     card = {
         field: row.get(field)
         for field in (
@@ -73,7 +73,6 @@ def _card(row: dict[str, Any]) -> dict[str, Any]:
             "service_ad_count",
             "users_rating_count",
             "rating_avg",
-            "boost_ad_count",
             "is_aadhar_gst_verified_count",
         )
     }
@@ -82,7 +81,7 @@ def _card(row: dict[str, Any]) -> dict[str, Any]:
     for field in ("rental_fee", "rating_avg"):
         card[field] = _number(card.get(field))
     card["service_ad_count"] = card.get("service_ad_count") or 0
-    card["boost_ad_count"] = card.get("boost_ad_count") or 0
+    card["boost_ad_count"] = int(is_boosted)
     card["is_aadhar_gst_verified_count"] = card.get("is_aadhar_gst_verified_count") or 0
     city_id = card.get("city_id")
     locality_id = card.get("locality_id")

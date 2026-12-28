@@ -739,14 +739,24 @@ def test_deterministic_result_uses_full_catalog_pagination(tmp_path):
 def test_deterministic_search_passes_live_boosts_into_catalog_order(tmp_path):
     adapter, _, repository = service(tmp_path, execution_path="deterministic_filter")
     repository.boosted_ids = {"2"}
-
-    adapter.filter_results(
-        GainrFilterResultRequest.model_validate(
-            {"searchTerm": "Bike", "filter": {}, "page": 1}
-        )
-    )
-
+    request = GainrFilterResultRequest(searchTerm="Bike")
+    ordinary = adapter.filter_results(request)["data"][0]
     assert repository.catalog_call[2]["boosted_ids"] == {"2"}
+    assert ordinary["boost_ad_count"] == 0
+
+    repository.boosted_ids = {"1"}
+    boosted = adapter.filter_results(request)["data"][0]
+    assert boosted == {**ordinary, "boost_ad_count": 1}
+    assert type(boosted["boost_ad_count"]) is int
+
+
+@pytest.mark.parametrize("route", ["deterministic_filter", "semantic"])
+def test_boost_only_filter_marks_all_returned_cards(tmp_path, route):
+    adapter, _, _ = service(tmp_path, execution_path=route)
+    request = GainrFilterResultRequest(
+        searchTerm="bike", filter=GainrSearchFilter(category_type=3)
+    )
+    assert adapter.filter_results(request)["data"][0]["boost_ad_count"] == 1
 
 
 def test_boost_lookup_failure_keeps_normal_search_available(tmp_path, monkeypatch):
@@ -764,6 +774,7 @@ def test_boost_lookup_failure_keeps_normal_search_available(tmp_path, monkeypatc
 
     assert response["status"] is True
     assert repository.catalog_call[2]["boosted_ids"] == set()
+    assert response["data"][0]["boost_ad_count"] == 0
 
 
 @pytest.mark.parametrize("execution_path", ["semantic", "direct_semantic"])
@@ -801,12 +812,17 @@ def test_semantic_routes_add_missing_matches_before_paging(
     response = adapter.filter_results(request)
 
     assert [card["id"] for card in response["data"]] == [25, 999, *range(1, 19)]
+    assert [card["boost_ad_count"] for card in response["data"]] == [1, 1] + [0] * 18
     page_two = adapter.filter_results(request.model_copy(update={"page": 2}))
     assert [card["id"] for card in page_two["data"]] == [*range(19, 25), *range(26, 40)]
+    # Ad 24 has an active boost but was not promoted for "bike".
+    assert [c["id"] for c in page_two["data"] if c["boost_ad_count"]] == [24]
     assert repository.boost_args[2] == {"1"}
     repository.boost_rows = []
     expired = adapter.filter_results(request)
     assert [card["id"] for card in expired["data"]] == list(range(1, 21))
+    expired_two = adapter.filter_results(request.model_copy(update={"page": 2}))
+    assert all(card["boost_ad_count"] == 0 for card in expired_two["data"])
     assert response["last_page"] == 3
     assert "boosted" not in response["data"][0]
 
@@ -1784,7 +1800,13 @@ def test_semantic_degraded_boost_lookup_preserves_search(tmp_path, monkeypatch):
 @pytest.mark.parametrize("route", ["deterministic_filter", "semantic"])
 def test_stated_city_only_limits_promotions_without_ui_location(tmp_path, route):
     adapter, _, repo = service(tmp_path, execution_path=route)
-    adapter.filter_results(GainrFilterResultRequest(searchTerm="bike Chennai"))
+    repo.boosted_ids = {"1", "2"}
+    response = adapter.filter_results(
+        GainrFilterResultRequest(searchTerm="bike Chennai")
+    )
+    assert response["data"][0]["boost_ad_count"] == 1
+    if repo.catalog_call:
+        assert repo.catalog_call[2]["boosted_ids"] == set()
     assert repo.boost_args[0]["categorical"]["city_name"] == "Chennai"
     ordinary = repo.catalog_call[0] if repo.catalog_call else repo.ranked_page_call[1]
     assert "city_name" not in ordinary["categorical"]

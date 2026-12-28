@@ -29,7 +29,6 @@ GAINR_CARD_INTEGER_FIELDS = (
     "total_like",
     "status",
     "service_ad_count",
-    "boost_ad_count",
     "is_aadhar_gst_verified_count",
 )
 GAINR_USER_FIELDS = (

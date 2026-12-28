@@ -412,7 +412,10 @@ class GainrCompatibilityService:
             speculative_embedding_future=speculative_embedding_future,
         )
         card_mapping_started = time.perf_counter()
-        cards = [self._card(row) for row in page.rows]
+        cards = [
+            self._card(row, is_boosted=str(row["id"]) in page.boosted_ids)
+            for row in page.rows
+        ]
         card_mapping_ms = (time.perf_counter() - card_mapping_started) * 1000
         response: dict[str, Any] = {
             "status": True,
