@@ -1,10 +1,12 @@
 import json
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
 
+from api.telemetry import search_api_usage_events, search_timings_ms
+from providers.ollama import DEFAULT_OLLAMA_PROVIDER
 from search import engine as search_engine
 from search import planner_catalog as query_planner_catalog
 from search.bm25 import PersistentBM25Index
@@ -2415,6 +2417,58 @@ def test_speculative_embedding_can_be_cancelled_before_local_work_starts(
     assert provider.calls == 0
     engine.close()
     index.close()
+
+
+def test_embedding_analytics_follow_the_vector_worker(tmp_path, monkeypatch):
+    index = build_index(tmp_path / "embedding-events.sqlite3")
+    gate = threading.Barrier(2, timeout=5)
+
+    class Collection:
+        query_limit_requires_count = False
+
+        def query(self, **kwargs):
+            return {key: [[]] for key in ("ids", "documents", "metadatas", "distances")}
+
+    def embed(query):
+        DEFAULT_OLLAMA_PROVIDER.last_embedding_metrics = {
+            "total_ms": float(query),
+            "load_ms": 2.5,
+        }
+        gate.wait()
+        return [0.1]
+
+    monkeypatch.setattr(DEFAULT_OLLAMA_PROVIDER, "embed_text", embed)
+    engine = ProductSearchEngine(collection=Collection(), bm25_index=index)
+
+    def retrieve(query, **kwargs):
+        return engine.retrieve(default_query_plan(query), {"categorical": {}}, **kwargs)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(retrieve, ("101", "222")))
+        for result, expected in zip(results, (101, 222), strict=True):
+            (event,) = search_api_usage_events(result)
+            assert (event.provider, event.operation, event.duration_ms) == (
+                "ollama",
+                "embedding",
+                expected,
+            )
+            timings = search_timings_ms(result, 300)
+            assert timings["embedding_ms"] == expected
+            assert timings["embedding_load_ms"] == 2.5
+            assert not search_api_usage_events({**result, "result_cache_hit": True})
+
+        prefetch = retrieve(
+            "prefetched",
+            query_embedding=[0.1],
+            embedding_prefetch_metrics={"total_ms": 34},
+        )
+        (event,) = search_api_usage_events(prefetch)
+        assert event.duration_ms == 34
+        assert not search_api_usage_events(retrieve("supplied", query_embedding=[0.1]))
+    finally:
+        engine.close()
+        index.close()
 
 
 def test_semantic_vector_and_bm25_retrieval_start_in_parallel(

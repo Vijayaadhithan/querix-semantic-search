@@ -246,7 +246,7 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             ",".join(active_filter_names(resolved_filters)) or "none",
         )
 
-        def run_vector() -> tuple[list[dict], float, dict]:
+        def run_vector() -> tuple[list[dict], float, dict, dict]:
             started = time.perf_counter()
             vector_metrics = {}
             results = vector_search(
@@ -264,7 +264,11 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
                 metrics=vector_metrics,
                 query_embedding=query_embedding,
             )
+            # Ollama timings are thread-local. Capture them on the worker that
+            # embedded this query, before the executor hands back its result.
+            embedding_metrics = {}
             if query_embedding is not None:
+                embedding_metrics = dict(embedding_prefetch_metrics or {})
                 vector_metrics["embedding_prefetch_ms"] = float(
                     (embedding_prefetch_metrics or {}).get(
                         "prefetch_total_ms",
@@ -277,7 +281,14 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
                         0.0,
                     )
                 )
-            return results, time.perf_counter() - started, vector_metrics
+            elif self.embedding_provider is None and "embedding_ms" in vector_metrics:
+                embedding_metrics = last_ollama_embedding_metrics()
+            return (
+                results,
+                time.perf_counter() - started,
+                vector_metrics,
+                embedding_metrics,
+            )
 
         def run_bm25() -> tuple[list[dict], float]:
             started = time.perf_counter()
@@ -307,10 +318,12 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
                     vector_results,
                     vector_seconds,
                     vector_metrics,
+                    embedding_metrics,
                 ) = vector_future.result()
             except Exception as exc:
                 vector_results, vector_seconds = [], 0.0
                 vector_metrics = {}
+                embedding_metrics = dict(embedding_prefetch_metrics or {})
                 retrieval_errors.append(("vector", exc))
                 LOGGER.exception(
                     "[search:%s] step=vector status=degraded error_type=%s",
@@ -367,9 +380,6 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
         # rank-fusion order and have passed the same hard filters and ad-type
         # validation as the reranked window.
         hybrid_tail_candidates = eligible_candidates[hybrid_top_k:]
-        embedding_metrics = dict(embedding_prefetch_metrics or {})
-        if not embedding_metrics and self.embedding_provider is None:
-            embedding_metrics = last_ollama_embedding_metrics()
         retrieval_total_ms = (time.perf_counter() - retrieval_started) * 1000
         LOGGER.info(
             "[search:%s] step=retrieve status=complete vector=%d bm25=%d "
