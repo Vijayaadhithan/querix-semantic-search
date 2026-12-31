@@ -249,10 +249,19 @@ def structured_chat(
             estimated_groq_tokens = None
             reason = None
             retry_after = 0.0
+            cooldown_fn = getattr(provider, "cooldown_retry_after", None)
+            if callable(cooldown_fn):
+                retry_after = float(cooldown_fn(provider_model) or 0.0)
+                if retry_after > 0:
+                    reason = "provider_cooldown"
             limiter = query_model_limiter(candidate_model)
-            if provider_name == "groq" and not getattr(provider, "api_key", True):
+            if (
+                reason is None
+                and provider_name == "groq"
+                and not getattr(provider, "api_key", True)
+            ):
                 reason = "missing_api_key"
-            elif limiter is not None:
+            elif reason is None and limiter is not None:
                 allowed, retry_after = limiter.allow()
                 if not allowed:
                     reason = "local_rate_limit"

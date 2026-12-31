@@ -21,7 +21,7 @@ def register_system_routes(
     auth_store: AnalyticsAuthStore,
 ) -> None:
     @application.get("/api/v1/live", tags=["system"])
-    def live() -> dict[str, str]:
+    async def live() -> dict[str, str]:
         return {"status": "ok"}
 
     @application.get("/api/v1/ready", tags=["system"])

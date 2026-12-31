@@ -7,6 +7,7 @@ import argparse
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -51,8 +52,7 @@ def warm_bm25(
 
     timings: list[float] = []
     result_counts: list[int] = []
-    uri = f"file:{path.resolve()}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as connection:
+    with closing(sqlite3.connect(path, timeout=10)) as connection:
         connection.execute("PRAGMA query_only=ON")
         for query in queries:
             tokens = tokenize_query(query)

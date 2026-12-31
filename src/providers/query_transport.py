@@ -9,7 +9,10 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 
-FALLBACK_HTTP_STATUSES = {404, 408, 429, 500, 502, 503, 504}
+FALLBACK_HTTP_STATUSES = {401, 403, 404, 408, 429, 500, 502, 503, 504}
+QUERY_FAILURE_COOLDOWN_SECONDS = 15.0
+QUERY_RATE_LIMIT_COOLDOWN_SECONDS = 30.0
+QUERY_AUTH_COOLDOWN_SECONDS = 60.0
 
 _QUERY_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "query_provider_deadline",
@@ -190,15 +193,74 @@ def strip_json_fence(text: str) -> str:
     return stripped.strip()
 
 
+def _retry_after_seconds(response) -> float | None:
+    if response is None:
+        return None
+    try:
+        retry_after = response.headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if retry_after is None:
+        return None
+    try:
+        return max(float(retry_after), 0.0)
+    except ValueError:
+        return None
+
+
 class QueryProviderTransport:
     """Share transport mechanics while providers own their wire contracts."""
 
-    def __init__(self, api_key: str, base_url: str, timeout_seconds: float):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        timeout_seconds: float,
+        *,
+        clock=time.monotonic,
+    ):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.clock = clock
         self._state = threading.local()
         self._http_adapter = pooled_http_adapter()
+        self._cooldown_lock = threading.Lock()
+        self._unavailable_until: dict[str, float] = {}
+
+    def cooldown_retry_after(self, model: str) -> float:
+        now = self.clock()
+        with self._cooldown_lock:
+            return max(self._unavailable_until.get(model, 0.0) - now, 0.0)
+
+    def set_cooldown(self, model: str, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        with self._cooldown_lock:
+            self._unavailable_until[model] = max(
+                self._unavailable_until.get(model, 0.0),
+                self.clock() + seconds,
+            )
+
+    def _cooldown_for_http_error(
+        self,
+        model: str,
+        exc: requests.HTTPError,
+    ) -> None:
+        response = exc.response
+        status = response.status_code if response is not None else 0
+        if status == 429:
+            retry_after = _retry_after_seconds(response)
+            self.set_cooldown(
+                model,
+                retry_after
+                if retry_after is not None
+                else QUERY_RATE_LIMIT_COOLDOWN_SECONDS,
+            )
+        elif status in {401, 403}:
+            self.set_cooldown(model, QUERY_AUTH_COOLDOWN_SECONDS)
+        elif status in {408, 500, 502, 503, 504}:
+            self.set_cooldown(model, QUERY_FAILURE_COOLDOWN_SECONDS)
 
     @property
     def last_chat_metrics(self) -> dict[str, object]:

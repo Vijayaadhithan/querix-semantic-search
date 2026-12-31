@@ -81,10 +81,55 @@ def test_compound_inline_rechecks_original_constraints_on_winners(where):
         {"$and": [DRIVER, {"unknown": "abc"}]},
         {"rental_fee": "100", "city_id": 1},
         {"rental_duration": {"$gte": 3}},
+        {"locality_id": 42},
+        {"user_gender": 1},
+        {"rental_fee": {"$gt": 1, "$lte": 500}},
     ],
 )
 def test_unsupported_predicates_cannot_be_partially_projected(where):
     assert not supports_compound_filters(where)
+
+
+def test_compound_inline_short_circuits_zero_matches_and_supports_gt_fee():
+    where = {
+        "$and": [
+            {"city_id": 129},
+            {"rental_fee": {"$gt": 1}},
+            {"rental_fee": {"$lte": 500}},
+        ]
+    }
+    assert supports_compound_filters(where)
+    statements = []
+
+    class Cursor:
+        def execute(self, query, params):
+            statements.append((" ".join(query.split()), params))
+
+        def fetchone(self):
+            return {"n": 0, "with_city": 0}
+
+        def fetchall(self):
+            raise AssertionError("Zero-match compound probe must not rank rows")
+
+    clause, values = _metadata_filter_sql(where)
+    rows, strategy, eligible = _optimized_query_rows(
+        "vectors",
+        Cursor(),
+        vector_literal="[1,2]",
+        n_results=80,
+        where_clause=f"WHERE {clause}",
+        filter_clause=clause,
+        filter_params=values,
+        where=where,
+        exact_filter_max_rows=100,
+        post_filter_n_results=800,
+        city_membership_sql="membership",
+        city_embeddings_sql="embeddings",
+        compound_filters_sql="filters",
+        city_inline_max_rows=30000,
+    )
+    assert (rows, strategy, eligible) == ([], "exact_compound_inline", 0)
+    assert len(statements) == 1
 
 
 @pytest.mark.parametrize("n,with_city", [(30001, 30001), (100, 99)])

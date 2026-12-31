@@ -236,3 +236,31 @@ def test_exact_vector_reference_disables_indexes_in_one_transaction(monkeypatch)
     assert calls[0][0] == "SET LOCAL enable_indexscan = off"
     assert calls[1][0] == "SET LOCAL enable_bitmapscan = off"
     assert "ORDER BY embedding <=> %s::vector" in calls[2][0]
+
+
+def test_mutating_standby_slot_blocks_rollback_and_recall_catches_truncation(tmp_path):
+    from storage.index_generations import (
+        mark_candidate_mutating,
+        promote_candidate,
+        read_generation_state,
+        record_candidate_ready,
+        restore_active_slot,
+    )
+
+    profile = _profile(tmp_path)
+    record_candidate_ready(
+        profile,
+        slot="b",
+        generation="run-1",
+        validation={"source_rows": 10, "vectors": 10, "bm25": 10},
+    )
+    promote_candidate(profile, slot="b", generation="run-1")
+    mark_candidate_mutating(profile, slot="a")
+    state = read_generation_state(profile)
+    assert state["previous_slot"] is None
+    assert state["slots"]["a"]["status"] == "mutating"
+    with pytest.raises(RuntimeError, match="mutating"):
+        restore_active_slot(profile, "a")
+
+    # Returning 1 valid row out of 40 exact neighbors must score 1/40, not 1.0.
+    assert generations._recall(["doc-1"], [f"doc-{i}" for i in range(1, 41)]) == 0.025

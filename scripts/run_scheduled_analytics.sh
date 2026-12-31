@@ -4,6 +4,7 @@ set -Eeuo pipefail
 PROJECT_DIR="${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 COMPANY_ID="${COMPANY_ID:?COMPANY_ID must be set explicitly for the tenant}"
 LOCK_FILE="${LOCK_FILE:-/tmp/semantic-search-analytics-${COMPANY_ID}.lock}"
+BATCH_LOCK_FILE="${BATCH_LOCK_FILE:-/tmp/semantic-search-batch-${COMPANY_ID}.lock}"
 ANALYTICS_BATCH_SIZE="${ANALYTICS_BATCH_SIZE:-500}"
 ANALYTICS_RETRY_DELAYS="${ANALYTICS_RETRY_DELAYS:-60 300 900}"
 ANALYTICS_RECOVERY_ONLY="${ANALYTICS_RECOVERY_ONLY:-0}"
@@ -43,6 +44,13 @@ fi
 if [[ "$ANALYTICS_RECOVERY_ONLY" == "1" ]] && \
   [[ ! -f "$RECOVERY_DIR/upload.pending" && ! -f "$RECOVERY_DIR/refresh.pending" ]]; then
   exit 0
+fi
+# Wait for any active shadow ingestion to finish so 1g batch jobs do not
+# overlap in memory on an 8 GB host.
+exec 7>"$BATCH_LOCK_FILE"
+if ! flock -w 600 7; then
+  echo "Timed out waiting for scheduled batch lock for ${COMPANY_ID}." >&2
+  exit 1
 fi
 python3 scripts/render_service_env.py --production --check
 mkdir -p "$RECOVERY_DIR"

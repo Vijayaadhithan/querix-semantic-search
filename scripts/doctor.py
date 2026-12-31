@@ -2,6 +2,7 @@ import argparse
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import requests
@@ -17,6 +18,7 @@ from core.settings import (
     API_TENANT_MAX_CONCURRENT_SEARCHES,
     EMBED_MODEL,
     GEMINI_API_KEY,
+    GROQ_API_KEY,
     MYSQL_RESULT_TABLE,
     MYSQL_TABLE,
     OLLAMA_BASE_URL,
@@ -29,6 +31,7 @@ from core.settings import (
     VOYAGE_API_KEY,
 )
 from core.tenant_config import discover_tenant_profiles
+from ingestion.state import ingestion_state_path, read_ingestion_state
 from storage.index_generations import resolve_generation
 from storage.mysql import mysql_connection, quote_mysql_identifier
 from storage.postgres import (
@@ -156,14 +159,29 @@ def check_bm25(profile=None) -> bool:
             "missing; run python -m cli.ingest --company <slug> --database",
         )
     try:
-        uri = f"file:{path}?mode=ro"
-        with sqlite3.connect(uri, uri=True) as connection:
+        with closing(sqlite3.connect(path, timeout=10)) as connection:
+            connection.execute("PRAGMA query_only=ON")
             count = int(
                 connection.execute("SELECT COUNT(*) FROM products").fetchone()[0]
             )
     except (sqlite3.Error, TypeError) as exc:
         return report("BM25 index", False, type(exc).__name__)
     return report("BM25 index", count > 0, f"{count} indexed products")
+
+
+def check_ingestion_state(profile=None) -> bool:
+    if profile is None:
+        return True
+    state = read_ingestion_state(ingestion_state_path(profile.storage.bm25_path))
+    return report(
+        "Ingestion state",
+        state is None,
+        (
+            "idle"
+            if state is None
+            else f"active/incomplete ({state.get('status', 'invalid')})"
+        ),
+    )
 
 
 def check_search_analytics(profile=None) -> bool:
@@ -314,9 +332,19 @@ def main() -> int:
             ),
         ),
         report(
-            "Gemini API key",
-            bool(GEMINI_API_KEY),
-            "configured" if GEMINI_API_KEY else "missing in .env",
+            "Query planner keys",
+            bool(GEMINI_API_KEY or GROQ_API_KEY),
+            (
+                ", ".join(
+                    name
+                    for name, configured in (
+                        ("groq", bool(GROQ_API_KEY)),
+                        ("gemini", bool(GEMINI_API_KEY)),
+                    )
+                    if configured
+                )
+                or "missing GROQ_API_KEY and GEMINI_API_KEY"
+            ),
         ),
         check_ollama(),
         check_redis(),
@@ -324,6 +352,7 @@ def main() -> int:
         check_database(profile),
         check_vectors(profile),
         check_bm25(profile),
+        check_ingestion_state(profile),
         check_search_analytics(profile),
     ]
     if args.production:

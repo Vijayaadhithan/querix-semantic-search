@@ -178,3 +178,23 @@ def test_redis_token_budget_reserves_weighted_tokens(monkeypatch):
     assert number_of_keys == 1
     assert args[0].startswith("test:provider_token_limit:query:groq")
     assert args[3:] == (8000, 120000, 2000)
+
+
+def test_redis_type_error_does_not_trip_circuit_breaker_and_token_uses_redis_time(
+    monkeypatch,
+):
+    client = FakeRedisClient()
+    monkeypatch.setattr(
+        redis_cache.redis.Redis,
+        "from_url",
+        lambda *_args, **_kwargs: client,
+    )
+    cache = RedisJsonCache("redis://localhost:6379/0", "test")
+    assert cache.ping() is True
+    assert cache.connected is True
+
+    # An unserializable payload must not trip the Redis connectivity cooldown.
+    assert cache.set_json("ns", "bad", {"broken": object()}, 60) is False
+    assert cache.connected is True
+    assert "redis.call('TIME')" in redis_cache.TOKEN_BUCKET_SCRIPT
+    assert "math.max(0, now - updated_ms)" in redis_cache.TOKEN_BUCKET_SCRIPT

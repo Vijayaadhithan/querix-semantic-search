@@ -1157,3 +1157,57 @@ def test_daily_quota_uses_shared_window_even_after_worker_restart(monkeypatch):
     gemini_client.QUERY_MODEL_LIMITERS.clear()
     assert gemini_client.groq_daily_limiter().allow() == (False, 77)
     assert gemini_client.groq_daily_limiter().allow() == (False, 30)
+
+
+def test_groq_401_falls_back_to_gemini_and_enters_cooldown(monkeypatch):
+    groq_calls = []
+    gemini_calls = []
+    now = [100.0]
+
+    class AuthErrorResponse:
+        status_code = 401
+        headers = {}
+
+        def raise_for_status(self):
+            error = requests.HTTPError("401 Unauthorized")
+            error.response = self
+            raise error
+
+        def json(self):
+            return {"error": {"code": "invalid_api_key"}}
+
+    groq_provider = GroqProvider(api_key="revoked-key", timeout_seconds=3)
+    groq_provider.clock = lambda: now[0]
+    monkeypatch.setattr(
+        groq_provider,
+        "_post",
+        lambda *_args, **_kwargs: groq_calls.append(1) or AuthErrorResponse(),
+    )
+
+    class WorkingGemini:
+        last_chat_metrics = {"model": "gemini-test", "total_ms": 1.0}
+
+        def structured_chat(self, *_args):
+            gemini_calls.append(1)
+            return '{"semantic_query":"car"}'
+
+    monkeypatch.setattr(
+        gemini_client,
+        "QUERY_EXTRACT_MODELS",
+        ("groq:openai/gpt-oss-20b", "google:gemini-test"),
+    )
+    monkeypatch.setattr(gemini_client, "DEFAULT_GROQ_PROVIDER", groq_provider)
+    monkeypatch.setattr(gemini_client, "DEFAULT_GEMINI_PROVIDER", WorkingGemini())
+    monkeypatch.setattr(gemini_client, "query_model_limiter", lambda _: None)
+    monkeypatch.setattr(gemini_client, "query_model_token_limiter", lambda _: None)
+
+    first = gemini_client.structured_chat("groq:openai/gpt-oss-20b", "s", "u", {})
+    second = gemini_client.structured_chat("groq:openai/gpt-oss-20b", "s", "u", {})
+    assert first == '{"semantic_query":"car"}'
+    assert second == '{"semantic_query":"car"}'
+    assert len(groq_calls) == 1
+    assert len(gemini_calls) == 2
+    assert (
+        gemini_client.last_query_model_metrics()["attempts"][0]["reason"]
+        == "provider_cooldown"
+    )

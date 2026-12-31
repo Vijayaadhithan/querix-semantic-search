@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException, Response
@@ -13,6 +13,14 @@ from .dashboard_cache import DashboardActivityCache
 from .filters import DashboardFilters
 from .prepared_views import SnapshotChanged, activity_view_key, dashboard_records
 from .store import AnalyticsSnapshotStore
+
+
+def _utc_iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC).isoformat()
+    return value.astimezone(UTC).isoformat()
 
 
 class AnalyticsDashboardService:
@@ -179,8 +187,8 @@ class AnalyticsDashboardService:
                 category=category,
                 execution_path=execution_path if internal else None,
                 language=language,
-                created_from=(created_from.isoformat() if created_from else None),
-                created_to=created_to.isoformat() if created_to else None,
+                created_from=_utc_iso(created_from),
+                created_to=_utc_iso(created_to),
                 include_filtered_results=include_filtered_results,
                 request_kind=request_kind,
                 city_id=city_id,
@@ -217,13 +225,16 @@ class AnalyticsDashboardService:
             candidate.strip() for candidate in str(if_none_match or "").split(",")
         }
         if "*" in candidates or etag in candidates or f"W/{etag}" in candidates:
-            return Response(
+            not_modified = Response(
                 status_code=304,
                 headers={
                     "ETag": etag,
                     "Cache-Control": "private, max-age=300, must-revalidate",
                 },
             )
+            for cookie_header in response.headers.getlist("set-cookie"):
+                not_modified.headers.append("set-cookie", cookie_header)
+            return not_modified
         response.headers["ETag"] = etag
         response.headers["Cache-Control"] = "private, max-age=300, must-revalidate"
         return payload

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import sqlite3
@@ -24,6 +25,7 @@ from storage.search_analytics import (
 LOGGER = logging.getLogger("uvicorn.error")
 _STOP = object()
 _SCHEMA_VERSION = 4
+DEFAULT_MAX_SPOOL_ROWS = 100_000
 
 
 def _utc_iso(value: datetime) -> str:
@@ -77,12 +79,30 @@ def serialize_search_analytics_event(event: SearchAnalyticsEvent) -> str:
     )
 
 
+def _finite_ms(value: Any) -> float:
+    measured = float(value)
+    if not math.isfinite(measured):
+        raise ValueError("Invalid analytics timing")
+    return measured
+
+
 def deserialize_search_analytics_event(
     payload_json: str,
 ) -> SearchAnalyticsEvent:
     payload = json.loads(payload_json)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a search analytics object")
     if int(payload.get("schema_version", 0)) not in {1, 2, 3, _SCHEMA_VERSION}:
         raise ValueError("Unsupported search analytics spool schema")
+    timings = payload.get("timings_ms", {})
+    attempts = payload.get("api_usage", [])
+    if not isinstance(timings, dict):
+        raise ValueError("Invalid search analytics timings")
+    if not isinstance(attempts, list) or not all(isinstance(a, dict) for a in attempts):
+        raise ValueError("Invalid search analytics attempts")
+    for key in ("plan_cache_hit", "result_cache_hit"):
+        if payload.get(key) not in (None, True, False):
+            raise ValueError("Invalid search analytics cache flag")
     return SearchAnalyticsEvent(
         request_id=str(payload["request_id"]),
         company_id=str(payload["company_id"]),
@@ -91,13 +111,10 @@ def deserialize_search_analytics_event(
         result_count=int(payload.get("result_count", 0)),
         total_results=int(payload.get("total_results", 0)),
         status=str(payload.get("status") or "success"),
-        duration_ms=float(payload.get("duration_ms", 0.0)),
+        duration_ms=_finite_ms(payload.get("duration_ms", 0.0)),
         plan_cache_hit=payload.get("plan_cache_hit"),
         result_cache_hit=payload.get("result_cache_hit"),
-        timings_ms={
-            str(name): float(value)
-            for name, value in (payload.get("timings_ms") or {}).items()
-        },
+        timings_ms={str(name): _finite_ms(value) for name, value in timings.items()},
         context=sanitize_search_analytics_context(payload.get("context")),
         created_at=datetime.fromisoformat(str(payload["created_at"])),
         api_usage=tuple(
@@ -111,52 +128,53 @@ def deserialize_search_analytics_event(
                 output_tokens=int(item.get("output_tokens", 0)),
                 thought_tokens=int(item.get("thought_tokens", 0)),
                 total_tokens=int(item.get("total_tokens", 0)),
-                duration_ms=float(item.get("duration_ms", 0.0)),
+                duration_ms=_finite_ms(item.get("duration_ms", 0.0)),
                 failure_reason=str(item.get("failure_reason") or ""),
             )
-            for item in payload.get("api_usage") or []
+            for item in attempts
         ),
     )
 
 
-def _connect_spool(path: Path) -> sqlite3.Connection:
+def _connect_spool(path: Path, *, initialize: bool = True) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     new_database = not path.exists()
     connection = sqlite3.connect(path, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout=10000")
-    if new_database:
-        connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS search_analytics_spool (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            request_id TEXT NOT NULL UNIQUE,
-            company_id TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            spooled_at TEXT NOT NULL
+    if initialize:
+        if new_database:
+            connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS search_analytics_spool (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL UNIQUE,
+                company_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                spooled_at TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    connection.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_search_spool_company_id
-        ON search_analytics_spool (company_id, id)
-        """
-    )
-    connection.commit()
-    with suppress(OSError):
-        os.chmod(path, 0o600)
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_search_spool_company_id
+            ON search_analytics_spool (company_id, id)
+            """
+        )
+        connection.commit()
+        with suppress(OSError):
+            os.chmod(path, 0o600)
     return connection
 
 
 @contextmanager
-def _spool_connection(path: Path):
-    connection = _connect_spool(path)
+def _spool_connection(path: Path, *, initialize: bool = True):
+    connection = _connect_spool(path, initialize=initialize)
     try:
         yield connection
     finally:
@@ -176,15 +194,18 @@ def search_analytics_spool_status(
     path = Path(path)
     if not path.exists():
         return {"pending": 0, "spool_bytes": 0}
-    with _spool_connection(path) as connection:
-        row = connection.execute(
-            """
-            SELECT COUNT(*) AS pending
-            FROM search_analytics_spool
-            WHERE company_id = ?
-            """,
-            (company_id,),
-        ).fetchone()
+    with _spool_connection(path, initialize=False) as connection:
+        try:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS pending
+                FROM search_analytics_spool
+                WHERE company_id = ?
+                """,
+                (company_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return {"pending": 0, "spool_bytes": 0}
     related_paths = (
         path,
         Path(f"{path}-wal"),
@@ -207,11 +228,15 @@ class SQLiteSearchAnalyticsSpoolStore:
         *,
         company_id: str,
         queue_capacity: int = 1000,
+        max_pending_rows: int = DEFAULT_MAX_SPOOL_ROWS,
     ):
         if queue_capacity <= 0:
             raise ValueError("queue_capacity must be greater than zero")
+        if max_pending_rows <= 0:
+            raise ValueError("max_pending_rows must be greater than zero")
         self.path = Path(path)
         self.company_id = company_id
+        self.max_pending_rows = max_pending_rows
         initialize_search_analytics_spool(self.path)
         self._queue: queue.Queue = queue.Queue(maxsize=queue_capacity)
         self._closed = False
@@ -279,7 +304,9 @@ class SQLiteSearchAnalyticsSpoolStore:
                     if item is _STOP:
                         return
                     payload_json = serialize_search_analytics_event(item)
-                    connection.execute(
+                    # The cap check and write share SQLite's writer lock even
+                    # when multiple workers append to the same spool file.
+                    cursor = connection.execute(
                         """
                         INSERT OR IGNORE INTO search_analytics_spool (
                             request_id,
@@ -288,7 +315,8 @@ class SQLiteSearchAnalyticsSpoolStore:
                             created_at,
                             spooled_at
                         )
-                        VALUES (?, ?, ?, ?, ?)
+                        SELECT ?, ?, ?, ?, ?
+                        WHERE (SELECT COUNT(*) FROM search_analytics_spool) < ?
                         """,
                         (
                             item.request_id,
@@ -296,11 +324,28 @@ class SQLiteSearchAnalyticsSpoolStore:
                             payload_json,
                             _utc_iso(item.created_at),
                             datetime.now(UTC).isoformat(),
+                            self.max_pending_rows,
                         ),
                     )
                     connection.commit()
+                    if cursor.rowcount == 0:
+                        with self._lock:
+                            self._dropped += 1
+                        LOGGER.warning(
+                            "Search analytics spool full or duplicate event "
+                            "company=%s max_pending_rows=%d",
+                            self.company_id,
+                            self.max_pending_rows,
+                        )
+                        continue
                 except Exception as exc:
-                    connection.rollback()
+                    with suppress(Exception):
+                        connection.rollback()
+                    if isinstance(exc, sqlite3.Error):
+                        with suppress(Exception):
+                            connection.close()
+                        with suppress(Exception):
+                            connection = _connect_spool(self.path)
                     with self._lock:
                         self._failed += 1
                     LOGGER.error(
@@ -315,7 +360,8 @@ class SQLiteSearchAnalyticsSpoolStore:
                 finally:
                     self._queue.task_done()
         finally:
-            connection.close()
+            with suppress(Exception):
+                connection.close()
 
     def flush(self, timeout_seconds: float = 5.0) -> bool:
         deadline = time.monotonic() + max(timeout_seconds, 0.0)
@@ -413,21 +459,45 @@ def deliver_search_analytics_spool(
                 ).fetchall()
             if not rows:
                 break
-            events = [
-                deserialize_search_analytics_event(row["payload_json"]) for row in rows
-            ]
-            if any(event.company_id != company_id for event in events):
-                raise ValueError("Search analytics spool contains a tenant mismatch")
-            write_search_analytics_events(
-                destination,
-                events,
-                search_history_table=search_history_table,
-                api_usage_table=api_usage_table,
-            )
-            uploaded += len(events)
-            row_ids = [int(row["id"]) for row in rows]
+            events: list[SearchAnalyticsEvent] = []
+            valid_row_ids: list[int] = []
+            bad_row_ids: list[int] = []
+            for row in rows:
+                try:
+                    event = deserialize_search_analytics_event(row["payload_json"])
+                except (
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    OverflowError,
+                    RecursionError,
+                ) as exc:
+                    bad_row_ids.append(int(row["id"]))
+                    LOGGER.error(
+                        "Dropping corrupt search analytics spool row "
+                        "company=%s row_id=%s error_type=%s",
+                        company_id,
+                        row["id"],
+                        type(exc).__name__,
+                    )
+                    continue
+                if event.company_id != company_id:
+                    raise ValueError(
+                        "Search analytics spool contains a tenant mismatch"
+                    )
+                events.append(event)
+                valid_row_ids.append(int(row["id"]))
+            if events:
+                write_search_analytics_events(
+                    destination,
+                    events,
+                    search_history_table=search_history_table,
+                    api_usage_table=api_usage_table,
+                )
+                uploaded += len(events)
+            row_ids = valid_row_ids + bad_row_ids
             placeholders = ", ".join("?" for _ in row_ids)
-            with _spool_connection(path) as spool:
+            with _spool_connection(path, initialize=False) as spool:
                 cursor = spool.execute(
                     f"""
                     DELETE FROM search_analytics_spool

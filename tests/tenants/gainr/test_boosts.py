@@ -153,3 +153,41 @@ def test_unscored_boosts_tie_only_with_each_other():
     assert promote(matches, result, None, 4) == ["15", "14"]
     result["supplemental_scores"] = {"14": 0.82}
     assert promote(matches, result, None, 4) == ["14", "15"]
+
+
+def test_city_aliases_match_promotion_filters_and_boost_filtering():
+    from tenants.gainr.boosts import promotion_filters
+
+    planned = {"resolved_filters": {"categorical": {"city_name": "Bengaluru"}}}
+    scoped = promotion_filters("car in bangalore", planned, {"categorical": {}})
+    assert scoped["categorical"]["city_name"] == "Bengaluru"
+
+    rows = [
+        {
+            "id": 20,
+            "title": "Honda City Car",
+            "subcategory_name": "Car",
+            "city_name": "Bengaluru",
+            "rental_fee": "invalid",
+        }
+    ]
+    matches = match_boosts(
+        rows, "car in bangalore", {}, {}, {}, {"subcategory_name": {"car": 2}}
+    )
+    assert [item.id for item in matches] == ["20"]
+    assert matches[0].fee == 0.0
+
+
+def test_scoring_documents_prioritizes_non_exact_boosts_within_cap():
+    from tenants.gainr.boosts import Boost
+
+    matches = [
+        Boost(f"exact-{i}", f"doc {i}", True, 100.0, False) for i in range(14)
+    ] + [
+        Boost("semantic-1", "semantic doc 1", False, 100.0, False),
+        Boost("semantic-2", "semantic doc 2", False, 100.0, False),
+    ]
+    scored = scoring_documents(matches)
+    assert len(scored) == 12
+    assert "semantic-1" in scored
+    assert "semantic-2" in scored

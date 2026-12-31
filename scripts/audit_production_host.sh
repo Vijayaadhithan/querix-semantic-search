@@ -83,7 +83,7 @@ else
   fail "Less than 5 GiB disk space is free"
 fi
 
-for service in api pgvector redis ollama; do
+for service in api analytics-api pgvector redis ollama; do
   container_id="$(docker compose --profile ollama ps -q "$service" 2>/dev/null)"
   if [[ -z "$container_id" ]]; then
     fail "Compose service is not running: ${service}"
@@ -108,6 +108,12 @@ if curl -fsS --max-time 10 http://127.0.0.1:8000/api/v1/ready >/dev/null; then
   pass "API readiness endpoint returns success"
 else
   fail "API readiness endpoint is not successful"
+fi
+
+if curl -fsS --max-time 10 http://127.0.0.1:8010/api/v1/ready >/dev/null; then
+  pass "Analytics API readiness endpoint returns success"
+else
+  fail "Analytics API readiness endpoint is not successful"
 fi
 
 redis_maxmemory="$(
@@ -161,7 +167,7 @@ fi
 if command -v ss >/dev/null 2>&1; then
   public_ports="$(
     ss -ltnH 2>/dev/null |
-      awk '$4 ~ /(^|:)(8000|5432|6379|11434)$/ && $4 !~ /^(127\.0\.0\.1|\[::1\]):/'
+      awk '$4 ~ /(^|:)(8000|8010|5432|6379|11434)$/ && $4 !~ /^(127\.0\.0\.1|\[::1\]):/'
   )"
   if [[ -z "$public_ports" ]]; then
     pass "Application and data ports are not publicly bound"
@@ -193,9 +199,21 @@ if command -v systemctl >/dev/null 2>&1; then
   fi
   if systemctl is-enabled --quiet semantic-search-warmup.timer && \
     systemctl is-active --quiet semantic-search-warmup.timer; then
-    pass "Hourly search-path warm-up timer is enabled and active"
+    pass "Scheduled search-path warm-up timer is enabled and active"
   else
-    warn "Hourly search-path warm-up timer is not both enabled and active"
+    warn "Scheduled search-path warm-up timer is not both enabled and active"
+  fi
+  if systemctl is-enabled --quiet semantic-search-analytics.timer && \
+    systemctl is-active --quiet semantic-search-analytics.timer; then
+    pass "Scheduled analytics refresh timer is enabled and active"
+  else
+    warn "Scheduled analytics refresh timer is not both enabled and active"
+  fi
+  if systemctl is-enabled --quiet semantic-search-analytics-recovery.timer && \
+    systemctl is-active --quiet semantic-search-analytics-recovery.timer; then
+    pass "Scheduled analytics recovery timer is enabled and active"
+  else
+    warn "Scheduled analytics recovery timer is not both enabled and active"
   fi
   legacy_refs="$(
     grep -RIl --exclude='*.wants' '/Peronsal_rag/.venv' \

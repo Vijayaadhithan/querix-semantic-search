@@ -27,9 +27,11 @@ from core.settings import (
     VOYAGE_RERANK_RPM_PER_MODEL,
     VOYAGE_RERANK_URL,
 )
+from providers.query_transport import pooled_http_adapter, thread_http_session
 from storage.redis import RedisJsonCache
 
 LOGGER = logging.getLogger("uvicorn.error")
+_ORIGINAL_REQUESTS_POST = requests.post
 
 
 def _provider_rate_limit_cache():
@@ -113,12 +115,21 @@ class HostedReranker:
                     clock=clock,
                     redis_cache=redis_cache,
                     scope=(f"{rate_limit_scope}:day" if rate_limit_scope else None),
+                    require_shared=redis_cache is not None,
                 )
             )
         self.clock = clock
         self._cooldown_lock = threading.Lock()
         self._unavailable_until = 0.0
         self._state = threading.local()
+        self._http_adapter = pooled_http_adapter()
+
+    def _post(self, *args, **kwargs):
+        if requests.post is _ORIGINAL_REQUESTS_POST:
+            return thread_http_session(self._state, self._http_adapter).post(
+                *args, **kwargs
+            )
+        return requests.post(*args, **kwargs)
 
     @property
     def last_usage(self) -> dict[str, int]:
@@ -184,7 +195,7 @@ class HostedReranker:
                     f"retry_after={retry_after:.1f}s"
                 )
         try:
-            response = requests.post(
+            response = self._post(
                 self.url,
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
@@ -207,13 +218,15 @@ class HostedReranker:
             status = getattr(response, "status_code", None)
             reason = f"http_{status}" if status else type(exc).__name__
             if status == 429:
+                retry_after = self._retry_after_seconds(response)
                 self._set_cooldown(
-                    self._retry_after_seconds(response)
-                    or RERANK_RATE_LIMIT_COOLDOWN_SECONDS
+                    retry_after
+                    if retry_after is not None
+                    else RERANK_RATE_LIMIT_COOLDOWN_SECONDS
                 )
-            elif status is not None or isinstance(
-                exc, (requests.Timeout, requests.ConnectionError)
-            ):
+            elif (
+                status is not None and (status >= 500 or status in {401, 403, 408})
+            ) or isinstance(exc, (requests.Timeout, requests.ConnectionError)):
                 self._set_cooldown(RERANK_FAILURE_COOLDOWN_SECONDS)
             raise RuntimeError(f"{self.name} reranker unavailable: {reason}") from exc
         except ValueError as exc:

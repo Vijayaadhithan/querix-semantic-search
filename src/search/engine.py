@@ -553,6 +553,11 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
         )
         # The cached ranking is organic. Only reuse boost scores when every
         # requested document is unchanged. Expired campaigns need no reranking.
+        requested_sort_order = (
+            (planned_result.get("query_plan") or {}).get("sort_order")
+            if planned_result is not None
+            else None
+        )
         supplemental_digests = {
             key: hashlib.sha256(document.encode()).hexdigest()
             for key, document in (supplemental_documents or {}).items()
@@ -566,6 +571,7 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             ranking_window,
             hydrate_products,
             supplemental_digests,
+            requested_sort_order,
         )
         if cached_result is not None:
             if speculative_embedding_future is not None:
@@ -609,6 +615,8 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
                 resolved_filters,
                 allowed_ad_types,
                 ranking_window,
+                None,
+                requested_sort_order,
             )
             return result
         prefetched_embedding = None
@@ -791,5 +799,6 @@ class ProductSearchEngine(SearchEngineSupportMixin, SearchRankingMixin):
             allowed_ad_types,
             ranking_window,
             supplemental_digests,
+            requested_sort_order,
         )
         return result

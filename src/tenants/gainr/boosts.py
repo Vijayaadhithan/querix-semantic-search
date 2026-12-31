@@ -11,6 +11,7 @@ from search.planner_rules import (
     FAST_PATH_FILLER_TOKENS,
     FAST_PATH_PRICE_TOKENS,
     FAST_PATH_SORT_TOKENS,
+    QUERY_FILTER_ALIASES,
 )
 from search.reranker import prioritize_verified_within_relevance_bands
 from tenants.gainr.policy import GainrSearchPolicy
@@ -22,8 +23,42 @@ _MIN_RELATIVE_SCORE = 0.75
 _POLICY = GainrSearchPolicy()
 
 
+_CITY_ALIASES = QUERY_FILTER_ALIASES.get("city", {})
+_CITY_ALIASES_BY_CANONICAL: dict[str, set[str]] = {}
+for _alias, _canonical in _CITY_ALIASES.items():
+    _CITY_ALIASES_BY_CANONICAL.setdefault(_canonical, set()).add(_alias)
+
+
 def _terms(text: str) -> set[str]:
     return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _canonical_location_terms(text: str) -> set[str]:
+    raw_terms = _terms(text)
+    expanded = set(raw_terms)
+    for token in raw_terms:
+        canonical = _CITY_ALIASES.get(token)
+        if canonical:
+            expanded.update(_terms(canonical))
+    return expanded
+
+
+def _location_terms_with_aliases(row: dict) -> set[str]:
+    locations = " ".join(
+        str(row.get(key) or "") for key in ("city_name", "locality_name", "state_name")
+    )
+    terms = _terms(locations)
+    city = " ".join(str(row.get("city_name") or "").casefold().split())
+    for alias in _CITY_ALIASES_BY_CANONICAL.get(city, ()):
+        terms.update(_terms(alias))
+    return terms
+
+
+def _safe_fee(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 @dataclass(frozen=True)
@@ -41,7 +76,11 @@ def promotion_filters(query: str, planned: dict, effective: dict) -> dict:
     if categorical.get("city_id") or categorical.get("locality_id"):
         return effective
     city = planned["resolved_filters"].get("categorical", {}).get("city_name")
-    if isinstance(city, str) and city and _terms(city) <= _terms(query):
+    if (
+        isinstance(city, str)
+        and city
+        and _terms(city) <= _canonical_location_terms(query)
+    ):
         return {**effective, "categorical": {**categorical, "city_name": city}}
     return effective
 
@@ -71,11 +110,7 @@ def match_boosts(rows, query, plan, effective, aliases, category_index) -> list[
     for row in rows:
         child = str(row.get("subcategory_name") or "").casefold()
         title = str(row.get("title") or "")
-        locations = " ".join(
-            str(row.get(key) or "")
-            for key in ("city_name", "locality_name", "state_name")
-        )
-        wanted = terms - _terms(locations)
+        wanted = terms - _location_terms_with_aliases(row)
         if not wanted:
             continue
         if (
@@ -110,7 +145,7 @@ def match_boosts(rows, query, plan, effective, aliases, category_index) -> list[
                 str(row["id"]),
                 candidate["text"],
                 exact,
-                float(row.get("rental_fee") or 0),
+                _safe_fee(row.get("rental_fee")),
                 str(row.get("user_is_aadhaar_gst_verified", "")).strip() == "1",
             )
         )
@@ -118,7 +153,13 @@ def match_boosts(rows, query, plan, effective, aliases, category_index) -> list[
 
 
 def scoring_documents(matches: list[Boost]) -> dict[str, str]:
-    return {item.id: item.document for item in matches[:_MAX_SCORED]}
+    # Non-exact matches require a reranker score to qualify for promotion,
+    # whereas exact matches are already unconditionally eligible. Score
+    # non-exact candidates first so many exact campaigns cannot starve them.
+    non_exact = [item for item in matches if not item.exact]
+    exact = [item for item in matches if item.exact]
+    selected = (non_exact + exact)[:_MAX_SCORED]
+    return {item.id: item.document for item in selected}
 
 
 def promote(matches: list[Boost], result: dict, sort_order, limit: int) -> list[str]:

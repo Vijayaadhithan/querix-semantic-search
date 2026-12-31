@@ -15,7 +15,7 @@ _BOOST_ADS_TABLE = quote_mysql_identifier("boost_ads")
 
 ACTIVE_BOOST_IDS = (
     f"SELECT boost.ads_id FROM {_BOOST_ADS_TABLE} AS boost "
-    "WHERE boost.deleted_at IS NULL "
+    "WHERE (boost.deleted_at IS NULL OR TRIM(boost.deleted_at) = '') "
     "AND boost.start_date <= CURDATE() "
     "AND boost.end_date >= CURDATE()"
 )

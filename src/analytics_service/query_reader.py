@@ -6,11 +6,12 @@ import json
 from typing import Any
 
 from analytics_service.query_pagination import (
+    QuerySortPosition,
     _query_sort_expression,
     decode_query_cursor,
     decode_query_sort_cursor,
     encode_query_cursor,
-    encode_query_sort_cursor,
+    encode_query_position,
 )
 
 
@@ -83,12 +84,28 @@ def query_records(
         )
         values.extend([cursor_created, cursor_created, cursor_request])
     elif cursor:
-        cursor_sort, cursor_direction, offset = decode_query_sort_cursor(cursor)
+        cursor_sort, cursor_direction, position = decode_query_sort_cursor(cursor)
         if (cursor_sort, cursor_direction) != (
             normalized_sort,
             normalized_direction,
         ):
             raise ValueError("Analytics query cursor does not match sorting")
+        if isinstance(position, int):
+            offset = position
+        else:
+            # NULL values always sort last. For equal values (including NULL)
+            # the two descending tie-breakers determine the next row.
+            tie = "(records.created_at, records.request_id) < (?, ?)"
+            if position.value is None:
+                clauses.append(f"({sort_expression} IS NULL AND {tie})")
+            else:
+                after = ">" if normalized_direction == "asc" else "<"
+                clauses.append(
+                    f"({sort_expression} IS NULL OR {sort_expression} {after} ? "
+                    f"OR ({sort_expression} = ? AND {tie}))"
+                )
+                values.extend([position.value, position.value])
+            values.extend([position.created_at, position.request_id])
     if query and exact_phrase:
         clauses.append(f"trim(json_extract(records.{field}, '$.normalized_query')) = ?")
         values.append(query)
@@ -105,8 +122,11 @@ def query_records(
         clauses.append("records.outcome = ?")
         values.append(outcome)
     if category:
-        clauses.append("records.categories_text LIKE ?")
-        values.append(f"%|{category}|%")
+        escaped_category = (
+            category.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        clauses.append("records.categories_text LIKE ? ESCAPE '\\'")
+        values.append(f"%|{escaped_category}|%")
     if execution_path:
         clauses.append(
             "LOWER(json_extract(records.internal_json, "
@@ -150,7 +170,7 @@ def query_records(
         )
     )
     values.append(limit + 1)
-    if not uses_default_cursor:
+    if offset:
         values.append(offset)
     with connection_factory() as connection:
         rows = connection.execute(
@@ -158,6 +178,7 @@ def query_records(
             SELECT
                 records.request_id,
                 records.created_at,
+                {sort_expression} AS sort_value,
                 records.{field} AS payload_json
             FROM analytics_query_records AS records
             INNER JOIN analytics_snapshots AS snapshots
@@ -165,7 +186,7 @@ def query_records(
             WHERE {" AND ".join(clauses)}
             ORDER BY {order_clause}
             LIMIT ?
-            {"OFFSET ?" if not uses_default_cursor else ""}
+            {"OFFSET ?" if offset else ""}
             """,
             tuple(values),
         ).fetchall()
@@ -179,10 +200,14 @@ def query_records(
                 visible[-1]["request_id"],
             )
             if uses_default_cursor
-            else encode_query_sort_cursor(
+            else encode_query_position(
                 normalized_sort,
                 normalized_direction,
-                offset + len(visible),
+                QuerySortPosition(
+                    visible[-1]["sort_value"],
+                    visible[-1]["created_at"],
+                    visible[-1]["request_id"],
+                ),
             )
         )
     result = {

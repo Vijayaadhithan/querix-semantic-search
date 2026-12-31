@@ -155,7 +155,7 @@ class SearchRankingMixin:
         unfiltered_count = len(results)
         cutoff = None
         if results:
-            top_score = float(results[0]["score"])
+            top_score = max(float(result["score"]) for result in results)
             cutoffs = []
             provider_floor = self.reranker_min_score_by_provider.get(
                 str(provider).casefold()

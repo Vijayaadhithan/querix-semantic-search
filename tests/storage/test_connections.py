@@ -341,3 +341,53 @@ def test_mysql_paged_iterator_honors_limit_across_pages(monkeypatch):
 
     assert [row["id"] for row in rows] == [1, 2, 3]
     assert requested_page_sizes == [2, 1]
+
+
+def test_closed_pool_fails_fast_and_validation_keeps_other_sockets_available(
+    monkeypatch,
+):
+    now = [100.0]
+    checked_out_during_ping = []
+
+    class FakeConnection:
+        open = True
+
+        def __init__(self, name, pool_ref):
+            self.name = name
+            self.pool_ref = pool_ref
+
+        def ping(self, reconnect=False):
+            if self.name == "one":
+                with self.pool_ref.connection() as live:
+                    checked_out_during_ping.append(live.name)
+
+        def close(self):
+            self.open = False
+
+    pool = database_store.DatabaseConnectionPool(
+        mysql_config(
+            pool_min_size=0,
+            pool_max_size=2,
+            pool_timeout_seconds=1.0,
+            pool_validation_interval_seconds=30,
+        )
+    )
+    names = ["one", "two"]
+    monkeypatch.setattr(
+        pool,
+        "_new_connection",
+        lambda: FakeConnection(names.pop(0), pool),
+    )
+    monkeypatch.setattr(database_store.time, "monotonic", lambda: now[0])
+
+    with pool.connection() as first, pool.connection() as second:
+        assert (first.name, second.name) == ("one", "two")
+
+    now[0] += 31
+    status = pool.validate_idle_connections()
+    assert status["checked"] == 2
+    assert checked_out_during_ping == ["two"]
+
+    pool.close()
+    with pytest.raises(RuntimeError, match="closed"), pool.connection():
+        pass

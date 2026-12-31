@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -409,3 +410,85 @@ def test_failed_daily_delivery_retains_local_rows(tmp_path, monkeypatch):
         )["pending"]
         == 1
     )
+
+
+def test_spool_limit_is_shared_by_writers_and_recovers_after_delivery(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "bounded.sqlite3"
+    writers = [
+        SQLiteSearchAnalyticsSpoolStore(path, company_id="gainr", max_pending_rows=2)
+        for _ in range(2)
+    ]
+    try:
+        for i in range(5):
+            writers[i % 2].submit(spool_event(request_id=str(i) * 32))
+        assert all(writer.flush() for writer in writers)
+        assert writers[0].status()["pending"] == 2
+        assert sum(writer.status()["dropped"] for writer in writers) == 3
+        patch_spool_destination(monkeypatch, lambda *_args, **_kwargs: None)
+        result = deliver_search_analytics_spool(
+            path,
+            mysql_config(),
+            company_id="gainr",
+            search_history_table="semantic_search_history",
+            api_usage_table="semantic_search_api_usage",
+        )
+        assert result["uploaded"] == 2
+        writers[0].submit(spool_event())
+        assert writers[0].flush()
+        assert writers[0].status()["pending"] == 1
+    finally:
+        for writer in writers:
+            writer.close()
+
+
+def test_spool_drops_corrupt_rows_without_blocking_valid_events(tmp_path, monkeypatch):
+    path = tmp_path / "poison.sqlite3"
+    store = SQLiteSearchAnalyticsSpoolStore(
+        path, company_id="gainr", max_pending_rows=2
+    )
+    store.submit(spool_event(request_id="1" * 32))
+    store.submit(spool_event(request_id="2" * 32))
+    store.close()
+
+    payload = json.loads(serialize_search_analytics_event(spool_event()))
+    invalid = [
+        "{not-valid-json",
+        "[]",
+        "null",
+        json.dumps({**payload, "timings_ms": [1]}),
+        json.dumps({**payload, "api_usage": [None]}),
+        json.dumps({**payload, "duration_ms": "NaN"}),
+    ]
+    with sqlite3.connect(path) as connection:
+        connection.executemany(
+            """
+            INSERT INTO search_analytics_spool
+            (request_id, company_id, payload_json, created_at, spooled_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (f"bad-{i}", "gainr", raw, "2026-01-01T00:00:00+00:00", "now")
+                for i, raw in enumerate(invalid)
+            ],
+        )
+        connection.commit()
+
+    uploaded = []
+
+    def capture(_conn, events, **_kwargs):
+        uploaded.extend(events)
+
+    patch_spool_destination(monkeypatch, capture)
+    result = deliver_search_analytics_spool(
+        path,
+        mysql_config(),
+        company_id="gainr",
+        search_history_table="semantic_search_history",
+        api_usage_table="semantic_search_api_usage",
+    )
+    assert result["uploaded"] == 2
+    assert result["deleted"] == 2 + len(invalid)
+    assert result["pending"] == 0
+    assert len(uploaded) == 2

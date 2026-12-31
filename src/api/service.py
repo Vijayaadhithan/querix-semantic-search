@@ -1,9 +1,12 @@
+import hashlib
 import json
 import logging
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -97,7 +100,7 @@ class ProductSearchService:
         self._monitor_degraded = 0
         self._monitor_events: deque[dict[str, Any]] = deque(maxlen=100)
         self._coalesce_lock = threading.Lock()
-        self._inflight_searches: dict[str, threading.Event] = {}
+        self._inflight_searches: dict[str, Future] = {}
 
     def warmup(self) -> float:
         with self._engine_lock:
@@ -270,38 +273,57 @@ class ProductSearchService:
             self._monitor_started += 1
         coalesce_key = self._coalesce_key(query, kwargs)
         owner = False
-        inflight: threading.Event | None = None
+        inflight: Future | None = None
         with self._coalesce_lock:
             inflight = self._inflight_searches.get(coalesce_key)
             if inflight is None:
-                inflight = threading.Event()
+                inflight = Future()
                 self._inflight_searches[coalesce_key] = inflight
                 owner = True
         try:
             if not owner:
                 wait_started = time.perf_counter()
-                completed = inflight.wait(
-                    timeout=max(10.0, self.search_slot_timeout_seconds)
-                )
-                if not completed:
+                try:
+                    shared_result = inflight.result(
+                        timeout=max(10.0, self.search_slot_timeout_seconds)
+                    )
+                except TimeoutError as exc:
                     with self._monitor_lock:
                         self._monitor_rejected += 1
                     raise SearchCapacityError(
                         "An identical search is still running; retry shortly."
-                    )
+                    ) from exc
+                wait_seconds = time.perf_counter() - wait_started
                 LOGGER.info(
                     "step=request_coalesce status=waited company=%s "
                     "query_chars=%d duration_ms=%.0f",
                     self.company_id or "legacy",
                     len(query),
-                    (time.perf_counter() - wait_started) * 1000,
+                    wait_seconds * 1000,
                 )
-            if capacity_acquired:
-                result = self.engine.search(query, **kwargs)
+                result = deepcopy(shared_result)
+                # The owner already recorded model/provider usage and timings.
+                result["result_cache_hit"] = True
+                result["result_cache_seconds"] = wait_seconds
+                result["query_model_metrics"] = {}
+                result["embedding_model_metrics"] = {}
+                result["reranker_attempts"] = []
+                result["seconds"] = 0.0
+                result["vector_seconds"] = 0.0
+                result["bm25_seconds"] = 0.0
+                result["reranker_load_seconds"] = 0.0
+                result["reranker_seconds"] = 0.0
+                result["related_tail_seconds"] = 0.0
             else:
-                with self.search_capacity_slot():
+                if capacity_acquired:
                     result = self.engine.search(query, **kwargs)
+                else:
+                    with self.search_capacity_slot():
+                        result = self.engine.search(query, **kwargs)
+                inflight.set_result(deepcopy(result))
         except Exception as exc:
+            if owner and inflight is not None and not inflight.done():
+                inflight.set_exception(exc)
             duration_ms = (time.perf_counter() - started) * 1000
             with self._monitor_lock:
                 self._monitor_failed += 1
@@ -395,16 +417,43 @@ class ProductSearchService:
                     current = self._inflight_searches.get(coalesce_key)
                     if current is inflight:
                         del self._inflight_searches[coalesce_key]
-                    inflight.set()
             with self._monitor_lock:
                 self._monitor_active -= 1
 
     @staticmethod
     def _coalesce_key(query: str, kwargs: dict[str, Any]) -> str:
+        planned = kwargs.get("planned_result")
+        planned_plan = (
+            planned.get("query_plan") if isinstance(planned, dict) else None
+        ) or {}
+        allowed_ad_types = kwargs.get("allowed_ad_types")
+        supplemental = kwargs.get("supplemental_documents")
+        supplemental_digests = (
+            {
+                str(key): hashlib.sha256(str(doc).encode("utf-8")).hexdigest()
+                for key, doc in sorted(supplemental.items())
+            }
+            if isinstance(supplemental, dict)
+            else None
+        )
+        normalized_kwargs: dict[str, Any] = {
+            "limit": kwargs.get("limit"),
+            "ranking_window": kwargs.get("ranking_window"),
+            "resolved_filters": kwargs.get("resolved_filters"),
+            "allowed_ad_types": (
+                sorted(str(value) for value in allowed_ad_types)
+                if allowed_ad_types is not None
+                else None
+            ),
+            "hydrate_products": kwargs.get("hydrate_products", True),
+            "sort_order": planned_plan.get("sort_order"),
+            "execution_path": planned_plan.get("execution_path"),
+            "supplemental_digests": supplemental_digests,
+        }
         return json.dumps(
             {
                 "query": " ".join(query.split()).casefold(),
-                "kwargs": kwargs,
+                "kwargs": normalized_kwargs,
             },
             sort_keys=True,
             default=str,
@@ -612,18 +661,29 @@ class ProductSearchService:
         execution_path = str(
             result.get("query_plan", {}).get("execution_path", "unknown")
         )
+        tracked = False
         if self.usage_store is not None:
-            self.usage_store.record(
-                company_id=company_id,
-                provider="internal",
-                model=execution_path,
-                operation="search",
-                status=("cache_hit" if result.get("result_cache_hit") else "success"),
-            )
-            for event in events:
-                self.usage_store.record(company_id=company_id, **event)
+            try:
+                self.usage_store.record(
+                    company_id=company_id,
+                    provider="internal",
+                    model=execution_path,
+                    operation="search",
+                    status=(
+                        "cache_hit" if result.get("result_cache_hit") else "success"
+                    ),
+                )
+                for event in events:
+                    self.usage_store.record(company_id=company_id, **event)
+                tracked = True
+            except Exception as exc:
+                LOGGER.warning(
+                    "usage_recording status=failed company=%s error_type=%s",
+                    company_id,
+                    type(exc).__name__,
+                )
         return {
-            "tracked": self.usage_store is not None,
+            "tracked": tracked,
             "model_requests": len(events),
             "input_tokens": sum(event["input_tokens"] for event in events),
             "output_tokens": sum(event["output_tokens"] for event in events),

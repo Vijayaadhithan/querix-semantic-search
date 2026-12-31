@@ -460,33 +460,75 @@ class AnalyticsAuthStore:
         except ValueError:
             normalized = ""
         now = self._now()
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            clauses = ["username_normalized = ?"]
-            values: list[str] = [normalized]
-            if required_role is not None:
-                clauses.append("role = ?")
-                values.append(required_role)
-            if normalized_company is not None:
-                clauses.append("company_id = ?")
-                values.append(normalized_company)
+        clauses = ["username_normalized = ?"]
+        values: list[str] = [normalized]
+        if required_role is not None:
+            clauses.append("role = ?")
+            values.append(required_role)
+        if normalized_company is not None:
+            clauses.append("company_id = ?")
+            values.append(normalized_company)
+        where_sql = " AND ".join(clauses)
+
+        # Read the candidate account without holding the process lock or a
+        # SQLite write transaction across CPU-intensive scrypt verification.
+        with self._connection() as connection:
             rows = connection.execute(
-                f"SELECT * FROM analytics_users WHERE {' AND '.join(clauses)}",
+                f"SELECT * FROM analytics_users WHERE {where_sql}",
                 values,
             ).fetchall()
-            row = rows[0] if len(rows) == 1 else None
+        row = rows[0] if len(rows) == 1 else None
+        initially_locked = False
+        if row is not None and row["locked_until"]:
+            try:
+                initially_locked = datetime.fromisoformat(row["locked_until"]) > now
+            except ValueError:
+                initially_locked = True
+
+        if initially_locked:
+            verified = False
+            rehashed_password = None
+        else:
             candidate_hash = (
                 row["password_hash"] if row is not None else self._dummy_password_hash
             )
             verified = _verify_password(candidate_hash, password)
+            rehashed_password = (
+                _password_hash(password)
+                if verified
+                and row is not None
+                and _password_needs_rehash(row["password_hash"])
+                else None
+            )
+
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                f"SELECT * FROM analytics_users WHERE {where_sql}",
+                values,
+            ).fetchall()
+            current_row = rows[0] if len(rows) == 1 else None
+            # Reject if the password hash changed while scrypt ran outside the lock.
+            if (
+                verified
+                and row is not None
+                and (
+                    current_row is None
+                    or current_row["password_hash"] != row["password_hash"]
+                )
+            ):
+                verified = False
+            row = current_row
             role_allowed = row is not None and (
                 required_role is None or row["role"] == required_role
             )
 
             locked = False
+            lock_expired = False
             if row is not None and row["locked_until"]:
                 try:
                     locked = datetime.fromisoformat(row["locked_until"]) > now
+                    lock_expired = not locked
                 except ValueError:
                     locked = True
 
@@ -504,7 +546,8 @@ class AnalyticsAuthStore:
                     and bool(row["active"])
                     and not verified
                 ):
-                    failed_attempts = int(row["failed_attempts"]) + 1
+                    prior_attempts = 0 if lock_expired else int(row["failed_attempts"])
+                    failed_attempts = prior_attempts + 1
                     locked_until = None
                     if failed_attempts >= self.max_login_attempts:
                         locked_until = _iso(now + timedelta(seconds=self.lock_seconds))
@@ -534,7 +577,7 @@ class AnalyticsAuthStore:
                 connection.commit()
                 return None
 
-            if _password_needs_rehash(row["password_hash"]):
+            if rehashed_password is not None:
                 connection.execute(
                     """
                     UPDATE analytics_users
@@ -542,7 +585,7 @@ class AnalyticsAuthStore:
                     WHERE user_id = ?
                     """,
                     (
-                        _password_hash(password),
+                        rehashed_password,
                         _iso(now),
                         row["user_id"],
                     ),
@@ -628,8 +671,7 @@ class AnalyticsAuthStore:
             return None
         now = self._now()
         digest = _session_digest(token)
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._connection() as connection:
             row = connection.execute(
                 """
                 SELECT
@@ -641,6 +683,7 @@ class AnalyticsAuthStore:
                     sessions.portal_type,
                     sessions.role AS session_role,
                     sessions.company_id AS session_company_id,
+                    sessions.last_seen_at,
                     sessions.expires_at,
                     sessions.idle_expires_at,
                     sessions.absolute_expires_at,
@@ -652,54 +695,69 @@ class AnalyticsAuthStore:
                 """,
                 (digest,),
             ).fetchone()
-            if (
-                row is None
-                or not bool(row["active"])
-                or row["revoked_at"] is not None
-                or row["session_role"] != row["role"]
-                or row["session_company_id"] != row["company_id"]
-            ):
-                connection.rollback()
-                return None
-            try:
-                idle_expires_at = datetime.fromisoformat(row["idle_expires_at"])
-                absolute_expires_at = datetime.fromisoformat(row["absolute_expires_at"])
-            except ValueError:
-                connection.rollback()
-                return None
-            expected_portal, idle_seconds, _ = self._session_policy(row["role"])
-            if (
-                row["portal_type"] != expected_portal
-                or (portal_type is not None and row["portal_type"] != portal_type)
-                or idle_expires_at <= now
-                or absolute_expires_at <= now
-            ):
-                connection.rollback()
-                return None
-            refreshed_idle_expires_at = min(
-                now + timedelta(seconds=idle_seconds),
-                absolute_expires_at,
-            )
-            expires_at = min(
-                refreshed_idle_expires_at,
-                absolute_expires_at,
-            )
-            connection.execute(
-                """
-                UPDATE analytics_sessions
-                SET last_seen_at = ?,
-                    idle_expires_at = ?,
-                    expires_at = ?
-                WHERE session_hash = ?
-                """,
-                (
-                    _iso(now),
-                    _iso(refreshed_idle_expires_at),
-                    _iso(expires_at),
-                    digest,
-                ),
-            )
-            connection.commit()
+        if (
+            row is None
+            or not bool(row["active"])
+            or row["revoked_at"] is not None
+            or row["session_role"] != row["role"]
+            or row["session_company_id"] != row["company_id"]
+        ):
+            return None
+        try:
+            idle_expires_at = datetime.fromisoformat(row["idle_expires_at"])
+            absolute_expires_at = datetime.fromisoformat(row["absolute_expires_at"])
+            current_expires_at = datetime.fromisoformat(row["expires_at"])
+        except ValueError:
+            return None
+        expected_portal, idle_seconds, _ = self._session_policy(row["role"])
+        if (
+            row["portal_type"] != expected_portal
+            or (portal_type is not None and row["portal_type"] != portal_type)
+            or idle_expires_at <= now
+            or absolute_expires_at <= now
+        ):
+            return None
+
+        refreshed_idle_expires_at = min(
+            now + timedelta(seconds=idle_seconds),
+            absolute_expires_at,
+        )
+        refreshed_expires_at = min(
+            refreshed_idle_expires_at,
+            absolute_expires_at,
+        )
+        touch_interval = min(60, max(1, idle_seconds // 10))
+        try:
+            last_seen_at = datetime.fromisoformat(row["last_seen_at"])
+            needs_touch = (now - last_seen_at) >= timedelta(seconds=touch_interval)
+        except (TypeError, ValueError):
+            needs_touch = True
+
+        expires_at = current_expires_at
+        if needs_touch and refreshed_expires_at > current_expires_at:
+            with self._lock, self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                cursor = connection.execute(
+                    """
+                    UPDATE analytics_sessions
+                    SET last_seen_at = ?,
+                        idle_expires_at = ?,
+                        expires_at = ?
+                    WHERE session_hash = ?
+                      AND revoked_at IS NULL
+                    """,
+                    (
+                        _iso(now),
+                        _iso(refreshed_idle_expires_at),
+                        _iso(refreshed_expires_at),
+                        digest,
+                    ),
+                )
+                connection.commit()
+                if cursor.rowcount == 0:
+                    return None
+            expires_at = refreshed_expires_at
+
         return AnalyticsPrincipal(
             user_id=row["user_id"],
             username=row["username"],
@@ -724,7 +782,8 @@ class AnalyticsAuthStore:
             return
         digest = _session_digest(token)
         now = _iso(self._now())
-        with self._connection() as connection:
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
                 SELECT
@@ -744,8 +803,9 @@ class AnalyticsAuthStore:
                 and portal_type is not None
                 and row["portal_type"] != portal_type
             ):
+                connection.rollback()
                 return
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE analytics_sessions
                 SET revoked_at = ?
@@ -753,7 +813,7 @@ class AnalyticsAuthStore:
                 """,
                 (now, digest),
             )
-            if row is not None:
+            if row is not None and cursor.rowcount > 0:
                 self._event(
                     connection,
                     row=row,
@@ -761,10 +821,14 @@ class AnalyticsAuthStore:
                     event_type="logout",
                     remote_address=remote_address,
                 )
+            connection.commit()
 
     def prune_expired_sessions(self) -> int:
-        now = _iso(self._now())
-        with self._connection() as connection:
+        now_dt = self._now()
+        now = _iso(now_dt)
+        auth_event_cutoff = _iso(now_dt - timedelta(days=90))
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 """
                 DELETE FROM analytics_sessions
@@ -774,4 +838,12 @@ class AnalyticsAuthStore:
                 """,
                 (now, now),
             )
+            connection.execute(
+                """
+                DELETE FROM analytics_auth_events
+                WHERE created_at < ?
+                """,
+                (auth_event_cutoff,),
+            )
+            connection.commit()
         return cursor.rowcount

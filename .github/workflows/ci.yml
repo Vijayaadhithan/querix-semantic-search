@@ -52,6 +52,9 @@ jobs:
       - name: Run tests
         run: uv run --frozen --group analytics pytest -q
 
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+
       - name: Validate Docker Compose
         run: |
           cp .env.example .env

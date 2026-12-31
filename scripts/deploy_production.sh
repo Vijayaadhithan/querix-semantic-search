@@ -15,7 +15,7 @@ ANALYTICS_READY_URL="${ANALYTICS_READY_URL:-http://127.0.0.1:8010/api/v1/ready}"
 
 cd "$PROJECT_DIR"
 
-for command_name in git docker curl python3; do
+for command_name in git docker curl flock python3; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     echo "Required command is missing: ${command_name}" >&2
     exit 1
@@ -39,7 +39,7 @@ if [[ -n "$working_changes" ]]; then
 fi
 
 exec 9>"$LOCK_FILE"
-if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+if ! flock -n 9; then
   echo "Another production deployment is already running." >&2
   exit 1
 fi
@@ -55,8 +55,15 @@ if ! flock -n 7; then
 fi
 
 ready_file="$(mktemp)"
+api_stopped=false
 cleanup() {
+  local exit_code=$?
   rm -f "$ready_file"
+  if [[ "$api_stopped" == "true" ]]; then
+    echo "Deployment failed while API was stopped; attempting to restart API..." >&2
+    docker compose --profile ollama up -d --no-deps api >&2 || true
+  fi
+  return "$exit_code"
 }
 trap cleanup EXIT
 
@@ -66,6 +73,21 @@ echo "Deploying revision ${revision} for company ${COMPANY_ID}."
 python3 scripts/ensure_service_credentials.py
 python3 scripts/render_service_env.py --production
 docker compose config --quiet
+
+# Preserve the currently deployed images as :previous before overwriting :local
+# so an operator can roll back immediately if the new revision fails readiness.
+api_image_name="${API_IMAGE_NAME:-personal-rag-api}"
+api_image_tag="${API_IMAGE_TAG:-local}"
+analytics_image_name="${ANALYTICS_IMAGE_NAME:-personal-rag-analytics}"
+analytics_image_tag="${ANALYTICS_IMAGE_TAG:-local}"
+if docker image inspect "${api_image_name}:${api_image_tag}" >/dev/null 2>&1; then
+  docker tag "${api_image_name}:${api_image_tag}" "${api_image_name}:previous"
+fi
+if docker image inspect "${analytics_image_name}:${analytics_image_tag}" >/dev/null 2>&1; then
+  docker tag "${analytics_image_name}:${analytics_image_tag}" "${analytics_image_name}:previous"
+fi
+
+docker compose --profile ollama up -d pgvector redis ollama
 docker compose build --pull api analytics-api
 if [[ "$RUN_ANALYTICS_MIGRATION" == "true" ]]; then
   docker compose run --rm --no-deps database-admin \
@@ -88,10 +110,15 @@ docker compose run --rm --no-deps telemetry-uploader \
     --company "$COMPANY_ID"
 python3 scripts/migrate_runtime_storage.py --preflight
 
-# The API is the only writer of its local SQLite state. Stop it before moving
-# the databases into the search-only bind mount, including any WAL sidecars.
+# The API is the only writer of its local SQLite state. Stop it only across
+# runtime storage migration, then restart it immediately to minimize downtime.
 docker compose stop api
+api_stopped=true
 python3 scripts/migrate_runtime_storage.py
+docker compose --profile ollama up -d --no-deps --force-recreate \
+  api analytics-api
+api_stopped=false
+
 docker compose run --rm --no-deps telemetry-uploader \
   python scripts/flush_search_analytics.py \
     --company "$COMPANY_ID"
@@ -101,9 +128,6 @@ if [[ "$RUN_ANALYTICS_INITIAL_REFRESH" == "true" ]]; then
       --company "$COMPANY_ID" \
       --if-missing
 fi
-docker compose --profile ollama up -d pgvector redis ollama
-docker compose --profile ollama up -d --no-deps --force-recreate \
-  api analytics-api
 
 ready=false
 for ((attempt = 1; attempt <= READINESS_ATTEMPTS; attempt++)); do
@@ -122,7 +146,17 @@ if [[ "$ready" != "true" ]]; then
   exit 1
 fi
 
-if ! curl -fsS --max-time 5 "$ANALYTICS_READY_URL" >/dev/null; then
+analytics_ready=false
+for ((attempt = 1; attempt <= READINESS_ATTEMPTS; attempt++)); do
+  if curl -fsS --max-time 5 "$ANALYTICS_READY_URL" >/dev/null 2>&1; then
+    analytics_ready=true
+    break
+  fi
+  echo "Waiting for Analytics API readiness (${attempt}/${READINESS_ATTEMPTS})..."
+  sleep "$READINESS_INTERVAL_SECONDS"
+done
+
+if [[ "$analytics_ready" != "true" ]]; then
   echo "Analytics API is not ready at ${ANALYTICS_READY_URL}." >&2
   docker compose logs --tail=200 analytics-api >&2 || true
   exit 1

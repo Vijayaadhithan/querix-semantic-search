@@ -3494,3 +3494,104 @@ def test_bm25_related_results_only_prioritize_status_one(tmp_path):
         assert [r["doc_id"] for r in priced] == ["1", "2", "3", "4", "5", "6"]
     finally:
         index.close()
+
+
+def test_result_cache_isolates_explicit_sort_orders(tmp_path, monkeypatch):
+    index = build_index(tmp_path / "sort-cache.sqlite3")
+    cache = DictSharedCache()
+    engine = ProductSearchEngine(
+        collection=FakeCollection(),
+        bm25_index=index,
+        shared_plan_cache=cache,
+    )
+    prices = {"1": 900, "2": 200}
+    monkeypatch.setattr(
+        search_engine,
+        "fetch_products_by_ids",
+        lambda ids: [{"id": str(i), "rental_fee": prices[str(i)]} for i in ids],
+    )
+    monkeypatch.setattr(
+        engine,
+        "retrieve",
+        lambda *_args, **_kwargs: {
+            "vector_results": [],
+            "bm25_results": [],
+            "candidates": [
+                {
+                    "id": "1",
+                    "text": "camera A",
+                    "metadata": {
+                        "source_type": "mysql",
+                        "source_table": engine.search_table,
+                        engine.search_id_column: "1",
+                    },
+                    "fusion_score": 0.9,
+                },
+                {
+                    "id": "2",
+                    "text": "camera B",
+                    "metadata": {
+                        "source_type": "mysql",
+                        "source_table": engine.search_table,
+                        engine.search_id_column: "2",
+                    },
+                    "fusion_score": 0.5,
+                },
+            ],
+            "hybrid_tail_candidates": [],
+            "vector_seconds": 0.0,
+            "bm25_seconds": 0.0,
+            "embedding_model_metrics": {},
+        },
+    )
+    monkeypatch.setattr(
+        engine,
+        "rank",
+        lambda _q, candidates, *_args, **_kwargs: {
+            "results": [
+                {**candidates[0], "score": 0.9},
+                {**candidates[1], "score": 0.5},
+            ],
+            "load_seconds": 0.0,
+            "seconds": 0.0,
+            "provider": "fake",
+            "attempts": [],
+            "best_score": 0.9,
+        },
+    )
+    base_plan = {
+        "query_plan": {
+            "semantic_query": "camera",
+            "keyword_query": "camera",
+            "target_ad_type": "offer",
+            "sort_order": None,
+            "execution_path": "semantic",
+            "inferred_categories": {},
+        },
+        "resolved_filters": {"categorical": {}},
+        "unresolved_filters": {},
+        "query_model_metrics": {},
+        "seconds": 0.0,
+    }
+    asc_plan = {
+        **base_plan,
+        "query_plan": {**base_plan["query_plan"], "sort_order": "price_asc"},
+    }
+    try:
+        sorted_first = engine.search(
+            "camera", limit=20, planned_result=asc_plan, hydrate_products=True
+        )
+        default_second = engine.search(
+            "camera", limit=20, planned_result=base_plan, hydrate_products=True
+        )
+        sorted_again = engine.search(
+            "camera", limit=20, planned_result=asc_plan, hydrate_products=True
+        )
+        assert sorted_first["product_ids"] == ["2", "1"]
+        assert default_second["result_cache_hit"] is False
+        assert default_second["product_ids"] == ["1", "2"]
+        assert sorted_again["result_cache_hit"] is True
+        assert sorted_again["product_ids"] == ["2", "1"]
+    finally:
+        engine.close()
+        index.close()

@@ -13,6 +13,7 @@ from core.settings import (
     QUERY_EXTRACT_TIMEOUT_SECONDS,
 )
 from providers.query_transport import (
+    QUERY_FAILURE_COOLDOWN_SECONDS,
     QueryModelUnavailableError,
     QueryProviderTransport,
     _effective_timeout,
@@ -166,17 +167,20 @@ class GeminiProvider(QueryProviderTransport):
             )
         except requests.HTTPError as exc:
             metrics.update(_http_error_metrics(exc))
+            self._cooldown_for_http_error(model, exc)
             error = _http_status_error(model, "google", exc)
             raise error from exc
         except QueryModelUnavailableError:
             raise
         except requests.Timeout as exc:
+            self.set_cooldown(model, QUERY_FAILURE_COOLDOWN_SECONDS)
             raise QueryModelUnavailableError(
                 model,
                 provider="google",
                 reason=_timeout_reason(),
             ) from exc
         except requests.ConnectionError as exc:
+            self.set_cooldown(model, QUERY_FAILURE_COOLDOWN_SECONDS)
             raise QueryModelUnavailableError(
                 model,
                 provider="google",

@@ -8,6 +8,7 @@ import sqlite3
 import time
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -20,6 +21,7 @@ from storage.database import count_database_rows
 from storage.index_generations import (
     candidate_generation,
     ensure_generation_state,
+    mark_candidate_mutating,
     record_candidate_ready,
     resolve_generation,
     seed_candidate_from_active,
@@ -40,8 +42,17 @@ def _ids(result: dict[str, Any]) -> list[str]:
 
 
 def _overlap(left: list[str], right: list[str]) -> float:
+    if not left and not right:
+        return 1.0
     denominator = max(min(len(left), len(right)), 1)
     return len(set(left) & set(right)) / denominator
+
+
+def _recall(returned: list[str], reference: list[str]) -> float:
+    reference_set = set(reference)
+    if not reference_set:
+        return 1.0 if not returned else 0.0
+    return len(set(returned) & reference_set) / len(reference_set)
 
 
 def _exact_vector_ids(collection, embedding: list[float], limit: int) -> list[str]:
@@ -70,8 +81,7 @@ def _bm25_ids(path, query: str, limit: int) -> list[str]:
     if not tokens:
         return []
     match_query = " OR ".join(f'"{token}"' for token in tokens)
-    uri = f"file:{path.resolve()}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as connection:
+    with closing(sqlite3.connect(path, timeout=10)) as connection:
         connection.execute("PRAGMA query_only=ON")
         rows = connection.execute(
             """
@@ -94,6 +104,7 @@ def validate_and_warm_candidate(
     overlap_floor: float = 0.80,
     vector_recall_floor: float = 0.40,
     vector_regression_tolerance: float = 0.05,
+    source_drift_tolerance: float = 0.01,
     compare_limit: int = 40,
     warm_candidates: int = 800,
 ) -> dict[str, Any]:
@@ -104,6 +115,8 @@ def validate_and_warm_candidate(
         raise ValueError("vector_recall_floor must be between zero and one")
     if not 0 <= vector_regression_tolerance <= 1:
         raise ValueError("vector_regression_tolerance must be between zero and one")
+    if not 0 <= source_drift_tolerance <= 1:
+        raise ValueError("source_drift_tolerance must be between zero and one")
     active = resolve_generation(profile)
     candidate = candidate_generation(profile)
     active_collection = get_tenant_vector_collection(active.profile, create=False)
@@ -123,7 +136,14 @@ def validate_and_warm_candidate(
         bm25_rows = candidate_bm25.count()
     finally:
         candidate_bm25.close()
-    if source_rows <= 0 or source_rows != vector_rows or source_rows != bm25_rows:
+    allowed_source_drift = int(source_rows * source_drift_tolerance)
+    if (
+        source_rows <= 0
+        or vector_rows <= 0
+        or bm25_rows <= 0
+        or vector_rows != bm25_rows
+        or abs(source_rows - vector_rows) > allowed_source_drift
+    ):
         raise RuntimeError(
             "Candidate count validation failed: "
             f"source={source_rows} vectors={vector_rows} bm25={bm25_rows}."
@@ -167,8 +187,8 @@ def validate_and_warm_candidate(
             embedding,
             compare_limit,
         )
-        active_vector_recall.append(_overlap(active_ids, active_exact_ids))
-        candidate_vector_recall.append(_overlap(candidate_ids, candidate_exact_ids))
+        active_vector_recall.append(_recall(active_ids, active_exact_ids))
+        candidate_vector_recall.append(_recall(candidate_ids, candidate_exact_ids))
         exact_vector_overlap.append(_overlap(active_exact_ids, candidate_exact_ids))
 
         active_bm25_ids = _bm25_ids(
@@ -290,6 +310,9 @@ def run_shadow_ingestion(
     ensure_generation_state(profile)
     seed = seed_candidate_from_active(profile)
     candidate = candidate_generation(profile)
+    # Invalidate rollback eligibility for the standby slot before mutating it so
+    # an aborted or failed-validation build can never be rolled back into prod.
+    mark_candidate_mutating(profile, slot=candidate.slot)
     started = time.perf_counter()
     ingest_mysql_source(
         batch_size=mysql_batch_size,

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
-from queue import Empty, LifoQueue
 
 from storage.mysql import (
     DEFAULT_MYSQL_CONFIG,
@@ -54,13 +54,14 @@ class DatabaseConnectionPool:
                 self.MYSQL_VALIDATION_INTERVAL_SECONDS,
             )
         )
-        self._idle: LifoQueue = LifoQueue(maxsize=self.max_size)
+        self._idle: deque = deque()
         self._lock = threading.Lock()
+        self._available = threading.Condition(self._lock)
         self._created = 0
         self._closed = False
         self._last_validated: dict[int, float] = {}
         for _ in range(self.min_size):
-            self._idle.put(self._create_reserved())
+            self._put_idle(self._create_reserved())
 
     def _reserve(self) -> bool:
         with self._lock:
@@ -72,6 +73,18 @@ class DatabaseConnectionPool:
     def _unreserve(self) -> None:
         with self._lock:
             self._created = max(self._created - 1, 0)
+            self._available.notify()
+
+    def _put_idle(self, connection) -> None:
+        discard = False
+        with self._lock:
+            if self._closed or len(self._idle) >= self.max_size:
+                discard = True
+            else:
+                self._idle.append(connection)
+                self._available.notify()
+        if discard:
+            self._discard(connection)
 
     def _new_connection(self):
         if isinstance(self.config, PostgresRuntimeConfig):
@@ -131,36 +144,30 @@ class DatabaseConnectionPool:
             self._unreserve()
 
     def validate_idle_connections(self) -> dict[str, int]:
-        """Validate every currently idle connection without blocking checkouts.
+        """Validate every currently idle connection one at a time.
 
-        A LIFO pool normally exercises only its newest connection during quiet
-        readiness checks. Older MySQL connections can therefore cross the
-        server's ``wait_timeout`` and make the next concurrent search pay for
-        dead-socket detection. Draining the idle queue lets maintenance touch
-        every available connection while checked-out connections continue to
-        serve traffic normally.
+        Checking connections individually from the oldest end of the deque
+        keeps remaining idle sockets available for concurrent live checkouts
+        while still reaching sockets that LIFO traffic rarely touches.
         """
-        idle_connections = []
-        while True:
-            try:
-                idle_connections.append(self._idle.get_nowait())
-            except Empty:
-                break
+        with self._lock:
+            to_check = len(self._idle)
 
-        healthy_connections = []
+        checked = 0
+        healthy = 0
         discarded = 0
-        for connection in idle_connections:
+        for _ in range(to_check):
+            with self._lock:
+                if self._closed or not self._idle:
+                    break
+                connection = self._idle.popleft()
+            checked += 1
             if self._usable(connection):
-                healthy_connections.append(connection)
+                healthy += 1
+                self._put_idle(connection)
             else:
                 self._discard(connection)
                 discarded += 1
-
-        for connection in healthy_connections:
-            if self._closed:
-                self._discard(connection)
-            else:
-                self._idle.put(connection)
 
         created = 0
         while True:
@@ -172,15 +179,12 @@ class DatabaseConnectionPool:
                 connection = self._create_reserved()
             except Exception:
                 break
-            if self._closed:
-                self._discard(connection)
-                break
-            self._idle.put(connection)
+            self._put_idle(connection)
             created += 1
 
         return {
-            "checked": len(idle_connections),
-            "healthy": len(healthy_connections),
+            "checked": checked,
+            "healthy": healthy,
             "discarded": discarded,
             "created": created,
         }
@@ -188,26 +192,31 @@ class DatabaseConnectionPool:
     def _acquire(self):
         deadline = time.monotonic() + self.timeout_seconds
         while True:
-            try:
-                connection = self._idle.get_nowait()
-            except Empty:
-                if self._reserve():
-                    try:
-                        return self._new_connection()
-                    except Exception:
-                        self._unreserve()
-                        raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        "Timed out waiting for a tenant database connection"
-                    ) from None
+            connection = None
+            reserved = False
+            with self._lock:
+                while True:
+                    if self._closed:
+                        raise RuntimeError("Database connection pool is closed")
+                    if self._idle:
+                        connection = self._idle.pop()
+                        break
+                    if self._created < self.max_size:
+                        self._created += 1
+                        reserved = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "Timed out waiting for a tenant database connection"
+                        ) from None
+                    self._available.wait(timeout=remaining)
+            if reserved:
                 try:
-                    connection = self._idle.get(timeout=remaining)
-                except Empty as exc:
-                    raise TimeoutError(
-                        "Timed out waiting for a tenant database connection"
-                    ) from exc
+                    return self._new_connection()
+                except Exception:
+                    self._unreserve()
+                    raise
             if self._usable(connection):
                 return connection
             self._discard(connection)
@@ -221,23 +230,22 @@ class DatabaseConnectionPool:
             self._discard(connection)
             raise
         else:
-            if self._closed or not self._locally_open(connection):
+            if not self._locally_open(connection):
                 self._discard(connection)
             else:
                 # A successful checkout is stronger evidence of a live
                 # connection than another remote ping. Mark it healthy and
                 # validate again only after it has actually been idle.
                 self._mark_validated(connection)
-                self._idle.put(connection)
+                self._put_idle(connection)
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-        while True:
-            try:
-                connection = self._idle.get_nowait()
-            except Empty:
-                break
+            idle_connections = list(self._idle)
+            self._idle.clear()
+            self._available.notify_all()
+        for connection in idle_connections:
             self._discard(connection)
 
 

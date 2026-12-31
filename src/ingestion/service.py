@@ -112,7 +112,7 @@ def embed_for_upsert(
         raise AssertionError("unreachable")
 
     embeddings = []
-    with ThreadPoolExecutor(max_workers=min(4, len(batches))) as executor:
+    with ThreadPoolExecutor(max_workers=min(2, len(batches))) as executor:
         for batch_number, batch_embeddings in enumerate(
             executor.map(embed_batch, batches),
             start=1,
@@ -427,8 +427,12 @@ def rebuild_mysql_bm25_index(
             mysql_config,
             fetch_batch_size=batch_size,
         ):
-            entry = prepare_bm25_index_row(
+            index_row = canonicalize_search_ready_row(
                 row,
+                getattr(tenant, "ingestion", TenantIngestionConfig()),
+            )
+            entry = prepare_bm25_index_row(
+                index_row,
                 bm25_column,
                 detected_primary_key,
                 mysql_config=mysql_config,

@@ -121,3 +121,44 @@ def test_embedding_error_includes_ollama_response(monkeypatch):
         assert "Ollama error: invalid duration -1" in str(exc)
     else:
         raise AssertionError("Expected the Ollama request to fail")
+
+
+def test_ollama_invalid_json_raises_runtime_error_and_metrics_are_thread_local(
+    monkeypatch,
+):
+    import threading
+
+    class BadJsonResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            raise ValueError("truncated JSON")
+
+    monkeypatch.setattr(
+        "providers.ollama.requests.post",
+        lambda *_args, **_kwargs: BadJsonResponse(),
+    )
+    provider = OllamaProvider(base_url="http://ollama.test")
+    try:
+        provider.embed_texts(["test"])
+    except RuntimeError as exc:
+        assert "invalid JSON" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError on invalid JSON")
+
+    provider.last_embedding_metrics = {"total_ms": 11.0}
+    other_thread_metrics = {}
+
+    def worker():
+        other_thread_metrics["before"] = provider.last_embedding_metrics
+        provider.last_embedding_metrics = {"total_ms": 99.0}
+        other_thread_metrics["after"] = provider.last_embedding_metrics
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    assert other_thread_metrics["before"] == {}
+    assert other_thread_metrics["after"] == {"total_ms": 99.0}
+    assert provider.last_embedding_metrics == {"total_ms": 11.0}

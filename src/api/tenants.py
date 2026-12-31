@@ -72,6 +72,7 @@ class TenantServicePool:
         self._services: OrderedDict[str, ProductSearchService] = OrderedDict()
         self._retired_services: list[tuple[float, ProductSearchService]] = []
         self._service_failures: dict[str, str] = {}
+        self._init_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
         self._reload_lock = threading.Lock()
 
@@ -178,6 +179,11 @@ class TenantServicePool:
             results[profile.company_id] = result
         return results
 
+    def _enforce_capacity_locked(self) -> None:
+        while len(self._services) > self.max_services:
+            _evicted_id, evicted = self._services.popitem(last=False)
+            self._retire_locked(evicted)
+
     def get(self, company_id: str) -> ProductSearchService:
         closable: list[ProductSearchService] = []
         with self._lock:
@@ -187,21 +193,45 @@ class TenantServicePool:
                 self._services.move_to_end(company_id)
                 service = existing
             else:
-                try:
-                    resolved = resolve_generation(self.registry.get(company_id))
-                    service = self._build_service(
-                        resolved.profile,
-                        generation=resolved.generation,
-                        generation_slot=resolved.slot,
-                    )
-                except Exception as exc:
+                service = None
+                init_lock = self._init_locks.setdefault(
+                    company_id,
+                    threading.Lock(),
+                )
+        for item in closable:
+            item.close()
+        if service is not None:
+            return service
+
+        with init_lock:
+            with self._lock:
+                existing = self._services.get(company_id)
+                if existing is not None:
+                    self._services.move_to_end(company_id)
+                    return existing
+            try:
+                resolved = resolve_generation(self.registry.get(company_id))
+                built = self._build_service(
+                    resolved.profile,
+                    generation=resolved.generation,
+                    generation_slot=resolved.slot,
+                )
+            except Exception as exc:
+                with self._lock:
                     self._service_failures[company_id] = type(exc).__name__
-                    raise
-                self._service_failures.pop(company_id, None)
-                self._services[company_id] = service
-                while len(self._services) > self.max_services:
-                    _evicted_id, evicted = self._services.popitem(last=False)
-                    self._retire_locked(evicted)
+                raise
+            with self._lock:
+                closable = self._collect_retired_locked()
+                existing = self._services.get(company_id)
+                if existing is not None:
+                    self._services.move_to_end(company_id)
+                    closable.append(built)
+                    service = existing
+                else:
+                    self._service_failures.pop(company_id, None)
+                    self._services[company_id] = built
+                    self._enforce_capacity_locked()
+                    service = built
         for item in closable:
             item.close()
         return service
@@ -256,7 +286,12 @@ class TenantServicePool:
         self._retired_services = retained
         return ready
 
-    def reload_generation(self, company_id: str) -> dict[str, Any]:
+    def reload_generation(
+        self,
+        company_id: str,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
         """Build the selected generation, then atomically route new requests."""
         started = time.perf_counter()
         with self._reload_lock:
@@ -264,7 +299,8 @@ class TenantServicePool:
             with self._lock:
                 current = self._services.get(company_id)
                 if (
-                    current is not None
+                    not force
+                    and current is not None
                     and getattr(current, "index_generation", None)
                     == resolved.generation
                     and getattr(current, "index_generation_slot", None) == resolved.slot
@@ -288,6 +324,7 @@ class TenantServicePool:
                 raise RuntimeError("Candidate index generation is not ready.")
 
             with self._lock:
+                closable = self._collect_retired_locked()
                 previous = self._services.get(company_id)
                 self._services[company_id] = candidate
                 self._services.move_to_end(company_id)
@@ -296,6 +333,9 @@ class TenantServicePool:
                     # before the swap and increment its active counter just
                     # afterwards. A grace period avoids closing that lease.
                     self._retire_locked(previous)
+                self._enforce_capacity_locked()
+            for item in closable:
+                item.close()
             return {
                 "status": "reloaded",
                 "company_id": company_id,
@@ -340,6 +380,7 @@ class TenantServicePool:
                 raise RuntimeError("Candidate index generation is not ready.")
 
             with self._lock:
+                closable = self._collect_retired_locked()
                 previous = self._services.get(company_id)
                 try:
                     promote_candidate(
@@ -354,6 +395,9 @@ class TenantServicePool:
                 self._services.move_to_end(company_id)
                 if previous is not None:
                     self._retire_locked(previous)
+                self._enforce_capacity_locked()
+            for item in closable:
+                item.close()
             return {
                 "status": "promoted",
                 "company_id": company_id,
@@ -381,6 +425,11 @@ class TenantServicePool:
             previous_generation = previous_state.get("generation")
             if not previous_generation:
                 raise RuntimeError("Previous index generation is not initialized.")
+            if previous_state.get("status") not in {"standby", "ready", "active"}:
+                raise RuntimeError(
+                    "Previous index generation was modified and is not safe "
+                    "for rollback."
+                )
 
             replacement = self._build_service(
                 profile_for_slot(base_profile, str(previous_slot)),
@@ -393,6 +442,7 @@ class TenantServicePool:
                 raise RuntimeError("Previous index generation is not ready.")
 
             with self._lock:
+                closable = self._collect_retired_locked()
                 current = self._services.get(company_id)
                 try:
                     restore_active_slot(base_profile, str(previous_slot))
@@ -403,6 +453,9 @@ class TenantServicePool:
                 self._services.move_to_end(company_id)
                 if current is not None:
                     self._retire_locked(current)
+                self._enforce_capacity_locked()
+            for item in closable:
+                item.close()
             return {
                 "status": "rolled_back",
                 "company_id": company_id,

@@ -755,3 +755,66 @@ def test_shared_legacy_auth_endpoints_are_not_available(portal_app):
         assert client.get("/api/v1/analytics/auth/me").status_code == 404
         assert client.post("/api/v1/analytics/auth/logout").status_code == 404
         assert client.get("/api/v1/gainr/analytics/dashboard").status_code == 401
+
+
+def test_expired_lockout_resets_failed_attempts_and_logout_replay_is_idempotent(
+    tmp_path,
+):
+    clock = MutableClock(datetime(2026, 7, 31, 12, 0, tzinfo=UTC))
+    store = AnalyticsAuthStore(
+        tmp_path / "lockout.sqlite3",
+        max_login_attempts=2,
+        lock_seconds=60,
+        password_min_length=15,
+        clock=clock,
+    )
+    store.create_user(
+        username="retry-user",
+        password="test-only-lockout-password",
+        role=COMPANY_USER,
+        company_id="gainr",
+    )
+    assert (
+        store.authenticate(
+            username="retry-user",
+            password="wrong-password-111",
+            required_role=COMPANY_USER,
+            required_company_id="gainr",
+        )
+        is None
+    )
+    assert (
+        store.authenticate(
+            username="retry-user",
+            password="wrong-password-222",
+            required_role=COMPANY_USER,
+            required_company_id="gainr",
+        )
+        is None
+    )
+    # Advance past lockout: a single typo must not immediately re-lock.
+    clock.advance(61)
+    assert (
+        store.authenticate(
+            username="retry-user",
+            password="wrong-password-333",
+            required_role=COMPANY_USER,
+            required_company_id="gainr",
+        )
+        is None
+    )
+    authenticated = store.authenticate(
+        username="retry-user",
+        password="test-only-lockout-password",
+        required_role=COMPANY_USER,
+        required_company_id="gainr",
+    )
+    assert authenticated is not None
+
+    store.revoke_session(authenticated.token, portal_type=COMPANY_PORTAL)
+    store.revoke_session(authenticated.token, portal_type=COMPANY_PORTAL)
+    with sqlite3.connect(store.path) as connection:
+        logout_count = connection.execute(
+            "SELECT COUNT(*) FROM analytics_auth_events WHERE event_type = 'logout'"
+        ).fetchone()[0]
+    assert logout_count == 1

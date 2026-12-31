@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from typing import Any
 
 from storage.vector_filters import (
@@ -208,6 +208,8 @@ def _optimized_query_rows(
             )
             probe = cursor.fetchone()
             if probe["n"] == probe["with_city"] and probe["n"] <= city_inline_max_rows:
+                if probe["n"] == 0:
+                    return [], "exact_compound_inline", 0
                 # Keep the small lookup as the driving relation. OFFSET 0
                 # prevents a hash join scanning the entire vector heap.
                 # Materialize only winner IDs before reading source payloads.
@@ -232,7 +234,9 @@ def _optimized_query_rows(
                     (vector_literal, *params, n_results, *filter_params),
                 )
                 return cursor.fetchall(), "exact_compound_inline", probe["n"]
-    if indexed_filter:
+            if probe["n"] > max(exact_filter_max_rows, city_inline_max_rows):
+                eligible_rows = int(probe["n"])
+    if indexed_filter and eligible_rows is None:
         # On broad cities a sequential scan detoasts thousands of metadata
         # values just to choose a ranking strategy. Scope the index preference
         # to this probe on the query's dedicated autocommit connection.
@@ -312,7 +316,8 @@ def _optimized_query_rows(
                 )
                 return cursor.fetchall(), strategy, eligible_rows
             finally:
-                cursor.execute("SET enable_indexscan = on")
+                with suppress(Exception):
+                    cursor.execute("SET enable_indexscan = on")
         if use_membership:
             # OFFSET 0 keeps this as a correlated index lookup during HNSW
             # traversal instead of letting the planner replace it with a join.

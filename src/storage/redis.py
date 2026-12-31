@@ -20,7 +20,8 @@ except ImportError:  # Allows diagnostics to explain a missing optional client.
 LOGGER = logging.getLogger("uvicorn.error")
 TOKEN_BUCKET_SCRIPT = """
 local key = KEYS[1]
-local now = tonumber(ARGV[1])
+local current_time = redis.call('TIME')
+local now = (tonumber(current_time[1]) * 1000) + math.floor(tonumber(current_time[2]) / 1000)
 local refill_per_ms = tonumber(ARGV[2])
 local capacity = tonumber(ARGV[3])
 local ttl_ms = tonumber(ARGV[4])
@@ -32,7 +33,8 @@ if tokens == nil then
   tokens = capacity
   updated_ms = now
 end
-tokens = math.min(capacity, tokens + ((now - updated_ms) * refill_per_ms))
+local elapsed_ms = math.max(0, now - updated_ms)
+tokens = math.min(capacity, tokens + (elapsed_ms * refill_per_ms))
 local allowed = 0
 if tokens >= cost then
   tokens = tokens - cost
@@ -158,14 +160,22 @@ class RedisJsonCache:
         if not self._can_attempt():
             return False
         try:
+            serialized = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            LOGGER.warning(
+                "Skipping unserializable Redis cache payload error=%s",
+                type(exc).__name__,
+            )
+            return False
+        try:
             self._client.set(
                 self._key(namespace, key),
-                json.dumps(value, separators=(",", ":"), ensure_ascii=False),
+                serialized,
                 ex=ttl_seconds,
             )
             self._mark_success()
             return True
-        except (RedisError, OSError, TypeError) as exc:
+        except (RedisError, OSError) as exc:
             self._mark_failure("set", exc)
             return False
 
@@ -230,7 +240,13 @@ class RedisJsonCache:
                 return updated
             except WatchError:
                 continue
-            except (RedisError, OSError, TypeError, ValueError) as exc:
+            except (TypeError, ValueError) as exc:
+                LOGGER.warning(
+                    "Skipping invalid Redis cache update payload error=%s",
+                    type(exc).__name__,
+                )
+                return None
+            except (RedisError, OSError) as exc:
                 self._mark_failure("prepend_unique", exc)
                 return None
         LOGGER.warning("Redis atomic cache update remained contended after retries.")
@@ -260,8 +276,10 @@ class RedisJsonCache:
                 ttl_ms,
             )
             self._mark_success()
-        except (RedisError, OSError, TypeError, ValueError) as exc:
+        except (RedisError, OSError) as exc:
             self._mark_failure("rate_limit", exc)
+            return None
+        except (TypeError, ValueError):
             return None
         if not isinstance(result, (list, tuple)) or len(result) != 2:
             return None
@@ -288,8 +306,10 @@ class RedisJsonCache:
                 window_ms,
             )
             self._mark_success()
-        except (RedisError, OSError, TypeError, ValueError) as exc:
+        except (RedisError, OSError) as exc:
             self._mark_failure("provider_rate_limit", exc)
+            return None
+        except (TypeError, ValueError):
             return None
         if not isinstance(result, (list, tuple)) or len(result) != 2:
             return None
@@ -322,8 +342,10 @@ class RedisJsonCache:
                 estimated_tokens,
             )
             self._mark_success()
-        except (RedisError, OSError, TypeError, ValueError) as exc:
+        except (RedisError, OSError) as exc:
             self._mark_failure("provider_token_limit", exc)
+            return None
+        except (TypeError, ValueError):
             return None
         if not isinstance(result, (list, tuple)) or len(result) != 2:
             return None

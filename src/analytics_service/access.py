@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from collections import OrderedDict, deque
 from datetime import datetime
 from typing import Any
 
@@ -27,6 +30,10 @@ class LoginRequest(BaseModel):
 class AnalyticsAccess:
     """Keep portal policy shared across company and internal routes."""
 
+    _LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
+    _LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 30
+    _LOGIN_RATE_LIMIT_MAX_BUCKETS = 1024
+
     def __init__(
         self,
         settings: AnalyticsSettings,
@@ -36,6 +43,31 @@ class AnalyticsAccess:
         self.settings = settings
         self.registry = registry
         self.auth_store = auth_store
+        self._login_attempts: OrderedDict[str, deque[float]] = OrderedDict()
+        self._login_lock = threading.Lock()
+
+    def _enforce_login_rate_limit(self, request: Request) -> None:
+        key = self.remote_address(request) or "unknown"
+        now = time.monotonic()
+        cutoff = now - self._LOGIN_RATE_LIMIT_WINDOW_SECONDS
+        with self._login_lock:
+            bucket = self._login_attempts.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._login_attempts[key] = bucket
+            else:
+                self._login_attempts.move_to_end(key)
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self._LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many login attempts; retry shortly.",
+                    headers={"Retry-After": "60"},
+                )
+            bucket.append(now)
+            while len(self._login_attempts) > self._LOGIN_RATE_LIMIT_MAX_BUCKETS:
+                self._login_attempts.popitem(last=False)
 
     def remote_address(self, request: Request) -> str | None:
         return request.client.host if request.client is not None else None
@@ -262,6 +294,7 @@ class AnalyticsAccess:
         required_company_id: str | None = None,
     ) -> dict[str, Any]:
         self.validate_browser_origin(request)
+        self._enforce_login_rate_limit(request)
         authenticated = self.authenticate(
             credentials,
             request,

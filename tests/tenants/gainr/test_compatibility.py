@@ -1,3 +1,4 @@
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -748,6 +749,19 @@ def test_deterministic_search_passes_live_boosts_into_catalog_order(tmp_path):
     boosted = adapter.filter_results(request)["data"][0]
     assert boosted == {**ordinary, "boost_ad_count": 1}
     assert type(boosted["boost_ad_count"]) is int
+
+
+def test_catalog_results_survive_usage_record_failure(tmp_path):
+    adapter, _, _ = service(tmp_path, execution_path="deterministic_filter")
+
+    class LockedStore:
+        def record(self, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+    adapter.product_search_service.usage_store = LockedStore()
+    response = adapter.filter_results(GainrFilterResultRequest(searchTerm="Bike"))
+    assert response["data"][0]["title"] == "Bike"
+    assert response["search_meta"]["usage"]["tracked"] is False
 
 
 @pytest.mark.parametrize("route", ["deterministic_filter", "semantic"])
@@ -1818,3 +1832,88 @@ def test_stated_city_only_limits_promotions_without_ui_location(tmp_path, route)
     ordinary = repo.catalog_call[0] if repo.catalog_call else repo.ranked_page_call[1]
     assert ordinary["categorical"]["city_id"] == 142
     assert "city_name" not in ordinary["categorical"]
+
+
+def test_explicit_category_override_downgrades_deterministic_plan_to_semantic(
+    tmp_path,
+):
+    adapter, engine, repository = service(
+        tmp_path, execution_path="deterministic_filter"
+    )
+    request = adapter.parse_filter_result(
+        {
+            "searchTerm": "Bike",
+            "filter": {"category_id": 5},
+            "page": 1,
+        }
+    )
+
+    response = adapter.filter_results(request)
+    assert response["status"] is True
+    assert len(engine.calls) == 1
+    assert repository.catalog_call is None
+    assert engine.calls[0][2]["resolved_filters"]["categorical"] == {
+        "main_category_id": 5,
+        "rental_duration": "Per Day",
+    }
+
+
+def test_category_type_uses_ranked_page_and_memory_cache_is_bounded(tmp_path):
+    adapter, _engine, repository = service(tmp_path, execution_path="semantic")
+    request = adapter.parse_filter_result(
+        {
+            "searchTerm": "comfortable car",
+            "filter": {"category_type": 2},
+            "page": 1,
+        }
+    )
+    adapter.filter_results(request)
+    assert repository.ranked_page_call is not None
+
+    adapter._MEMORY_CACHE_MAX_ENTRIES = 3
+    for i in range(6):
+        adapter._set_memory_cached(f"k-{i}", {"i": i}, 300)
+    assert len(adapter._memory_cache) == 3
+    assert "k-0" not in adapter._memory_cache
+    assert "k-5" in adapter._memory_cache
+
+
+@pytest.mark.parametrize(
+    "inferred,selected,route",
+    [
+        (
+            {"main_category_name": "  AUTOMOBILES "},
+            {"category_id": "4"},
+            "deterministic",
+        ),
+        ({"main_category_name": "Automobiles"}, {"category_id": 5}, "semantic"),
+        ({"main_category_name": "Unknown"}, {"category_id": 4}, "semantic"),
+        ({"subcategory_name": "Bike"}, {"subcategory_id": 312}, "deterministic"),
+        ({"subcategory_name": "Bike"}, {"subcategory_id": 313}, "semantic"),
+        (
+            {"main_category_name": "Automobiles", "subcategory_name": "Bike"},
+            {"category_id": 4},
+            "semantic",
+        ),
+    ],
+)
+def test_catalog_routing_checks_selected_category_identity(
+    tmp_path, inferred, selected, route
+):
+    adapter, engine, repo = service(tmp_path, execution_path="deterministic_filter")
+    adapter._category_id_index = {
+        "main_category_name": {"automobiles": 4},
+        "subcategory_name": {"bike": 312},
+    }
+    query = inferred.get("subcategory_name") or inferred["main_category_name"]
+    plan = engine.plan(query)
+    plan["resolved_filters"] = {"categorical": inferred}
+    engine.plan = lambda _query: plan
+    response = adapter.filter_results(
+        adapter.parse_filter_result({"searchTerm": query, "filter": selected})
+    )
+    assert response["search_meta"]["route"] == route
+    if route == "deterministic":
+        assert not engine.calls
+        assert repo.catalog_call is not None
+        assert response["search_meta"]["total_results"] == 41

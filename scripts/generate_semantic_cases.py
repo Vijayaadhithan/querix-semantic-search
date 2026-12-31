@@ -11,7 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from core.tenant_config import discover_tenant_profiles
-from storage.mysql import mysql_connection, quote_mysql_identifier
+from storage.mysql import (
+    MySQLRuntimeConfig,
+    mysql_active_condition,
+    mysql_connection,
+    quote_mysql_identifier,
+)
 from storage.postgres import (
     PostgresRuntimeConfig,
     postgres_connection,
@@ -187,6 +192,10 @@ def fetch_relevant_ids(config, filters: dict[str, Any], limit: int) -> list[str]
     table = table_name(config)
     clauses = []
     params: list[Any] = []
+    if isinstance(config, MySQLRuntimeConfig):
+        active_condition = mysql_active_condition(config)
+        if active_condition:
+            clauses.append(active_condition)
     for column, value in filters.items():
         clauses.append(f"{quote_identifier(config, column)} = %s")
         params.append(value)

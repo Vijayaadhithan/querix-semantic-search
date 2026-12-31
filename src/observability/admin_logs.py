@@ -17,16 +17,20 @@ LOG_LEVELS = {
 }
 
 _ASSIGNED_SECRET = re.compile(
-    r"(?i)(\b(?:x-api-key|x-admin-key|api[_-]?key|password|passwd|"
-    r"token|secret|key)\b\s*[:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+    r"(?i)((?:[\"']?\b(?:x-api-key|x-admin-key|api[_-]?key|password|passwd|"
+    r"token|secret|key)\b[\"']?)\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
 )
 _AUTHORIZATION_SECRET = re.compile(
-    r"(?i)(\bauthorization\b\s*[:=]\s*)(?:bearer\s+)?"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+    r"(?i)((?:[\"']?\bauthorization\b[\"']?)\s*[:=]\s*)(?:bearer\s+)?"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
 )
-_BEARER_SECRET = re.compile(r"(?i)(\bbearer\s+)[^\s,;]+")
-_URL_CREDENTIALS = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^:/\s]+:)[^@\s]+(@)")
+_COOKIE_SECRET = re.compile(
+    r"(?i)((?:[\"']?\b(?:set-cookie|cookie)\b[\"']?)\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\r\n;}\]]+)"
+)
+_BEARER_SECRET = re.compile(r"(?i)(\bbearer\s+)[^\s,;\"'}\]]+")
+_URL_CREDENTIALS = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^:/\s]*:)[^@\s]+(@)")
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _HTTP_STATUS = re.compile(r"\s(\d{3})(?:\s+[A-Z][A-Z ]*)?$")
 
@@ -47,6 +51,7 @@ def sanitize_log_message(message: str, *, max_chars: int = 2000) -> str:
     sanitized = _CONTROL_CHARACTERS.sub("", sanitized)
     sanitized = _URL_CREDENTIALS.sub(r"\1[REDACTED]\2", sanitized)
     sanitized = _AUTHORIZATION_SECRET.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _COOKIE_SECRET.sub(r"\1[REDACTED]", sanitized)
     sanitized = _ASSIGNED_SECRET.sub(r"\1[REDACTED]", sanitized)
     sanitized = _BEARER_SECRET.sub(r"\1[REDACTED]", sanitized)
     if len(sanitized) > max_chars:
@@ -60,8 +65,6 @@ def operational_event_kind(
 ) -> str | None:
     """Classify the small operational subset exposed by the admin feed."""
     if record.name == "uvicorn.access":
-        if "/api/v1/admin/logs" in message:
-            return None
         match = _HTTP_STATUS.search(message)
         if match is not None and 200 <= int(match.group(1)) < 400:
             return None

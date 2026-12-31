@@ -85,49 +85,54 @@ class MonthlyUsageStore:
         )
         now = datetime.now(UTC).isoformat()
         with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO monthly_usage (
-                    month_utc,
-                    company_id,
-                    provider,
-                    model,
-                    operation,
-                    status,
-                    requests,
-                    input_tokens,
-                    output_tokens,
-                    total_tokens,
-                    updated_at
+            try:
+                self._connection.execute(
+                    """
+                    INSERT INTO monthly_usage (
+                        month_utc,
+                        company_id,
+                        provider,
+                        model,
+                        operation,
+                        status,
+                        requests,
+                        input_tokens,
+                        output_tokens,
+                        total_tokens,
+                        updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (
+                        month_utc,
+                        company_id,
+                        provider,
+                        model,
+                        operation,
+                        status
+                    )
+                    DO UPDATE SET
+                        requests = requests + excluded.requests,
+                        input_tokens = input_tokens + excluded.input_tokens,
+                        output_tokens = output_tokens + excluded.output_tokens,
+                        total_tokens = total_tokens + excluded.total_tokens,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        month_utc,
+                        company_id,
+                        provider,
+                        model,
+                        operation,
+                        status,
+                        *values,
+                        now,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (
-                    month_utc,
-                    company_id,
-                    provider,
-                    model,
-                    operation,
-                    status
-                )
-                DO UPDATE SET
-                    requests = requests + excluded.requests,
-                    input_tokens = input_tokens + excluded.input_tokens,
-                    output_tokens = output_tokens + excluded.output_tokens,
-                    total_tokens = total_tokens + excluded.total_tokens,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    month_utc,
-                    company_id,
-                    provider,
-                    model,
-                    operation,
-                    status,
-                    *values,
-                    now,
-                ),
-            )
-            self._connection.commit()
+                self._connection.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self._connection.rollback()
+                raise
 
     def summary(
         self,

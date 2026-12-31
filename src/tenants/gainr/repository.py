@@ -125,7 +125,7 @@ class GainrDatabaseRepository:
                 f"""
                 SELECT DISTINCT ads_id
                 FROM {_BOOST_ADS_TABLE}
-                WHERE deleted_at IS NULL
+                WHERE (deleted_at IS NULL OR TRIM(deleted_at) = '')
                   AND start_date <= CURDATE()
                   AND end_date >= CURDATE()
                 """
@@ -319,7 +319,12 @@ class GainrDatabaseRepository:
                 "THEN 1 ELSE 0 END, sr.rental_fee DESC, sr.id DESC"
             ),
         }.get(sort_order, "sr.updated_at DESC, sr.id DESC")
-        boosted_ids = sorted(boosted_ids or (), key=int)
+        boosted_ids = sorted(
+            boosted_ids or (),
+            key=lambda value: (
+                (0, int(value)) if str(value).lstrip("-").isdigit() else (1, str(value))
+            ),
+        )
         boost_params: tuple[str, ...] = ()
         if boosted_ids:
             placeholders = ", ".join("%s" for _ in boosted_ids)

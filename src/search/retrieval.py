@@ -31,9 +31,11 @@ def metadata_matches_filters(
     for key, expected in resolved_filters["categorical"].items():
         actual = metadata.get(key)
         if isinstance(expected, (list, tuple, set)):
-            if actual not in expected:
+            if actual not in expected and (
+                actual is None or str(actual) not in {str(value) for value in expected}
+            ):
                 return False
-        elif actual != expected:
+        elif actual != expected and (actual is None or str(actual) != str(expected)):
             return False
 
     minimum = resolved_filters.get("min_rental_fee")
@@ -75,10 +77,13 @@ def vector_where_filter(
     if not include_unpriced:
         minimum = resolved_filters.get("min_rental_fee")
         maximum = resolved_filters.get("max_rental_fee")
-        if minimum is not None:
-            clauses.append({"rental_fee": {"$gte": minimum}})
-        if maximum is not None:
-            clauses.append({"rental_fee": {"$lte": maximum}})
+        if minimum is not None or maximum is not None:
+            if minimum is None or minimum <= UNPRICED_RENTAL_FEE_CEILING:
+                clauses.append({"rental_fee": {"$gt": UNPRICED_RENTAL_FEE_CEILING}})
+            else:
+                clauses.append({"rental_fee": {"$gte": minimum}})
+            if maximum is not None:
+                clauses.append({"rental_fee": {"$lte": maximum}})
     if not clauses:
         return None
     if len(clauses) == 1:
@@ -102,7 +107,8 @@ def vector_search(
     query_embedding=None,
 ):
     metrics = metrics if metrics is not None else {}
-    if getattr(collection, "query_limit_requires_count", True):
+    requires_count = getattr(collection, "query_limit_requires_count", True)
+    if requires_count:
         count_started = time.perf_counter()
         row_count = collection.count()
         metrics["count_ms"] = (time.perf_counter() - count_started) * 1000
@@ -141,23 +147,21 @@ def vector_search(
             "categorical", {}
         ):
             exact_filter_max_rows = city_exact_filter_max_rows
+        overfetch_limit = min(
+            max(candidate_k, top_k) * VECTOR_POST_FILTER_OVERFETCH_FACTOR,
+            VECTOR_POST_FILTER_MAX_CANDIDATES,
+        )
+        if requires_count:
+            overfetch_limit = min(overfetch_limit, row_count)
         if where_filter is not None and post_filter_metadata == "adaptive":
             query_options["where"] = where_filter
             query_options["exact_filter_max_rows"] = exact_filter_max_rows
-            query_options["post_filter_n_results"] = min(
-                max(candidate_k, top_k) * VECTOR_POST_FILTER_OVERFETCH_FACTOR,
-                VECTOR_POST_FILTER_MAX_CANDIDATES,
-                row_count,
-            )
+            query_options["post_filter_n_results"] = overfetch_limit
         elif where_filter is not None and post_filter_metadata:
             # Some metadata-filtered ANN paths can be expensive on large
             # tables. Retrieve a bounded HNSW window and enforce the exact
             # constraints with metadata_matches_filters below.
-            query_options["n_results"] = min(
-                max(candidate_k, top_k) * VECTOR_POST_FILTER_OVERFETCH_FACTOR,
-                VECTOR_POST_FILTER_MAX_CANDIDATES,
-                row_count,
-            )
+            query_options["n_results"] = overfetch_limit
         elif where_filter is not None:
             query_options["where"] = where_filter
             query_options["exact_filter_max_rows"] = exact_filter_max_rows
@@ -321,15 +325,26 @@ def related_tail_product_ids(
     page_size = max(100, min(limit * 3, 500))
 
     while len(product_ids) < limit:
-        rows = index.browse(
-            resolved_filters,
-            page_size,
-            category_filters=category_filters,
-            exclude_doc_ids=set(exclude_doc_ids or set()),
-            offset=offset,
-            sort_order=sort_order,
-            include_unpriced=include_unpriced,
-        )
+        browse_kwargs = {
+            "category_filters": category_filters,
+            "exclude_doc_ids": set(exclude_doc_ids or set()),
+            "offset": offset,
+            "sort_order": sort_order,
+            "include_unpriced": include_unpriced,
+        }
+        try:
+            rows = index.browse(
+                resolved_filters,
+                page_size,
+                allowed_ad_types=expected_types,
+                **browse_kwargs,
+            )
+        except TypeError:
+            rows = index.browse(
+                resolved_filters,
+                page_size,
+                **browse_kwargs,
+            )
         if not rows:
             break
         offset += len(rows)

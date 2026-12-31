@@ -162,7 +162,14 @@ def main() -> None:
         planner_prompt_context=profile.planner_prompt_context,
         planner_query_aliases=profile.planner_query_aliases,
         search_policy=build_search_policy(profile.search_policy),
-        vector_post_filter_metadata=False,
+        vector_post_filter_metadata=(
+            "adaptive"
+            if profile.retrieval.adaptive_vector_post_filter_metadata
+            else False
+        ),
+        city_vector_exact_filter_max_rows=(
+            profile.retrieval.city_vector_exact_filter_max_rows
+        ),
         semantic_related_tail_enabled=(profile.retrieval.semantic_related_tail_enabled),
         semantic_related_tail_requires_explicit_category=(
             profile.retrieval.semantic_related_tail_requires_explicit_category

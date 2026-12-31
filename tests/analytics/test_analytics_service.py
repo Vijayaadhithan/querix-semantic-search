@@ -1979,3 +1979,191 @@ def test_preparation_failure_keeps_active_snapshot_and_allows_session_writes(tmp
                 ).fetchone()[0]
                 == 0
             )
+
+
+def test_query_explorer_escapes_category_wildcards_normalizes_utc_and_caps_offset(
+    tmp_path,
+):
+    from datetime import timedelta, timezone
+
+    from analytics_service.dashboard import _utc_iso
+    from analytics_service.query_pagination import (
+        MAX_QUERY_SORT_OFFSET,
+        decode_query_sort_cursor,
+        encode_query_sort_cursor,
+    )
+
+    store = AnalyticsSnapshotStore(tmp_path / "query-security.sqlite3")
+    run_id = store.begin_refresh("gainr")
+    store.publish(
+        run_id=run_id,
+        company_id="gainr",
+        generated_at="2026-09-15T12:00:00+00:00",
+        source_watermark=None,
+        source_rows={"search_history": 2},
+        company_dashboard={},
+        internal_dashboard={},
+        query_records=[
+            (
+                {
+                    "request_id": "req-1",
+                    "created_at": "2026-09-15T10:00:00+00:00",
+                    "query": "car",
+                    "outcome": "fulfilled",
+                    "categories": ["Automobiles"],
+                    "language": "English",
+                },
+                {"request_id": "req-1", "created_at": "2026-09-15T10:00:00+00:00"},
+            ),
+            (
+                {
+                    "request_id": "req-2",
+                    "created_at": "2026-09-15T11:00:00+00:00",
+                    "query": "camera",
+                    "outcome": "fulfilled",
+                    "categories": [],
+                    "language": "English",
+                },
+                {"request_id": "req-2", "created_at": "2026-09-15T11:00:00+00:00"},
+            ),
+        ],
+    )
+    wildcard = store.query_records(
+        "gainr",
+        internal=False,
+        limit=10,
+        category="%",
+        include_facets=False,
+    )
+    assert wildcard["items"] == []
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    ist_cutoff = datetime(2026, 9, 15, 16, 0, tzinfo=ist)  # 10:30 UTC
+    utc_filtered = store.query_records(
+        "gainr",
+        internal=False,
+        limit=10,
+        created_from=_utc_iso(ist_cutoff),
+        include_facets=False,
+    )
+    assert [item["request_id"] for item in utc_filtered["items"]] == ["req-2"]
+
+    huge_cursor = encode_query_sort_cursor("outcome", "desc", MAX_QUERY_SORT_OFFSET + 1)
+    with pytest.raises(ValueError, match="Invalid analytics query cursor"):
+        decode_query_sort_cursor(huge_cursor)
+
+
+def _publish_queries(store, records, prepare_views=None):
+    return store.publish(
+        run_id=store.begin_refresh("gainr"),
+        company_id="gainr",
+        generated_at="2026-09-15T12:00:00+00:00",
+        source_watermark=None,
+        source_rows={},
+        company_dashboard={},
+        internal_dashboard={},
+        query_records=((record, record) for record in records),
+        prepare_views=prepare_views,
+    )
+
+
+def test_cleanup_failure_preserves_published_snapshot_and_retries(tmp_path, caplog):
+    store = AnalyticsSnapshotStore(tmp_path / "cleanup.sqlite3")
+    _publish_queries(store, [{"request_id": "old"}])
+    with store._connection() as db:
+        db.execute("""
+            CREATE TRIGGER fail_cleanup BEFORE DELETE ON analytics_query_records
+            WHEN OLD.request_id = 'old'
+            BEGIN SELECT RAISE(ABORT, 'cleanup failure'); END
+        """)
+
+    def prepare(candidate, version):
+        candidate.save_prepared_view(
+            "gainr", version, internal=False, view_key="test", payload={"ok": True}
+        )
+
+    version = _publish_queries(store, [{"request_id": "new"}], prepare)
+    assert "cleanup" in caplog.text.lower()
+    assert store.dashboard("gainr", internal=False)["snapshot"]["version"] == version
+    assert store.prepared_view("gainr", version, internal=False, view_key="test") == {
+        "ok": True
+    }
+    page = store.query_records("gainr", internal=False, limit=10, include_facets=False)
+    assert page["items"] == [{"request_id": "new"}]
+    with store._connection() as db:
+        assert (
+            db.execute(
+                "SELECT count(*) FROM analytics_refresh_runs WHERE status='complete'"
+            ).fetchone()[0]
+            == 2
+        )
+        db.execute("DROP TRIGGER fail_cleanup")
+    _publish_queries(store, [{"request_id": "latest"}])
+    with store._connection() as db:
+        assert [
+            r[0] for r in db.execute("SELECT request_id FROM analytics_query_records")
+        ] == ["latest"]
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+def test_sorted_query_pages_preserve_ties_and_nulls(tmp_path, direction):
+    store = AnalyticsSnapshotStore(tmp_path / "sorted.sqlite3")
+    _publish_queries(
+        store,
+        [
+            {
+                "request_id": str(i),
+                "created_at": f"2026-09-{10 + i // 2:02}T12:00:00+00:00",
+                "search": {"result_count": count},
+            }
+            for i, count in enumerate([2, 2, 0, None, 1, 2, None, None])
+        ],
+    )
+    cursor = None
+    seen = []
+    for _ in range(8):
+        page = store.query_records(
+            "gainr",
+            internal=False,
+            limit=1,
+            cursor=cursor,
+            sort_by="results",
+            sort_direction=direction,
+            include_facets=False,
+        )
+        seen.extend(row["request_id"] for row in page["items"])
+        cursor = page["next_cursor"]
+        if not page["has_more"]:
+            break
+    assert cursor is None
+    assert seen == list("24510763" if direction == "asc" else "51042763")
+
+
+def test_sorted_query_pages_continue_past_legacy_offset_limit(tmp_path):
+    from analytics_service.query_pagination import (
+        MAX_QUERY_SORT_OFFSET,
+        encode_query_sort_cursor,
+    )
+
+    store = AnalyticsSnapshotStore(tmp_path / "deep.sqlite3")
+    _publish_queries(
+        store,
+        (
+            {"request_id": str(i), "created_at": f"{i:06}"}
+            for i in range(MAX_QUERY_SORT_OFFSET + 3)
+        ),
+    )
+    cursor = encode_query_sort_cursor("created_at", "asc", MAX_QUERY_SORT_OFFSET)
+    for i in range(3):
+        page = store.query_records(
+            "gainr",
+            internal=False,
+            limit=1,
+            cursor=cursor,
+            sort_by="created_at",
+            sort_direction="asc",
+            include_facets=False,
+        )
+        assert page["items"][0]["request_id"] == str(MAX_QUERY_SORT_OFFSET + i)
+        cursor = page["next_cursor"]
+        assert bool(cursor) == page["has_more"] == (i < 2)

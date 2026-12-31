@@ -57,8 +57,13 @@ class PersistentBM25Index:
         # The API creates the index during application startup and serves
         # synchronous requests from worker threads. Short SQLite operations
         # are serialized here while vector/model/database work stays parallel.
-        self.connection = sqlite3.connect(self.path, check_same_thread=False)
+        self.connection = sqlite3.connect(
+            self.path,
+            check_same_thread=False,
+            timeout=10,
+        )
         self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA busy_timeout=10000")
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=NORMAL")
         self._ensure_schema()
@@ -303,15 +308,16 @@ class PersistentBM25Index:
 
     def filter_value_index(self) -> dict:
         value_index = {}
-        for column in FILTER_COLUMNS:
-            rows = self.connection.execute(
-                f"SELECT DISTINCT {column} AS value FROM products "
-                f"WHERE {column} IS NOT NULL AND TRIM({column}) <> ''"
-            ).fetchall()
-            value_index[column] = {
-                " ".join(str(row["value"]).casefold().split()): row["value"]
-                for row in rows
-            }
+        with self._lock:
+            for column in FILTER_COLUMNS:
+                rows = self.connection.execute(
+                    f"SELECT DISTINCT {column} AS value FROM products "
+                    f"WHERE {column} IS NOT NULL AND TRIM({column}) <> ''"
+                ).fetchall()
+                value_index[column] = {
+                    " ".join(str(row["value"]).casefold().split()): row["value"]
+                    for row in rows
+                }
         return value_index
 
     def category_id_index(self) -> dict[str, dict[str, int]]:
@@ -357,9 +363,11 @@ class PersistentBM25Index:
             f"{column} IS NOT NULL AND TRIM({column}) <> ''"
             for column in (child_column, *parent_columns)
         )
-        rows = self.connection.execute(
-            f"SELECT DISTINCT {selected_columns} FROM products WHERE {required_values}"
-        ).fetchall()
+        with self._lock:
+            rows = self.connection.execute(
+                f"SELECT DISTINCT {selected_columns} FROM products "
+                f"WHERE {required_values}"
+            ).fetchall()
         relationships: dict[str, set[tuple[str, ...]]] = {}
         for row in rows:
             normalized_child = " ".join(str(row[child_column]).casefold().split())
@@ -517,6 +525,7 @@ class PersistentBM25Index:
         offset: int = 0,
         sort_order: str | None = None,
         include_unpriced: bool = False,
+        allowed_ad_types: set[str] | None = None,
     ) -> list[dict]:
         """Return filtered category rows without requiring a keyword match."""
         if top_k <= 0 or offset < 0:
@@ -551,6 +560,14 @@ class PersistentBM25Index:
             resolved_filters,
             include_unpriced=include_unpriced,
         )
+        if allowed_ad_types is not None and "ad_type" not in categorical:
+            numeric_types = sorted(
+                {int(value) for value in allowed_ad_types if str(value).isdigit()}
+            )
+            if numeric_types:
+                placeholders = ", ".join("?" for _ in numeric_types)
+                conditions.append(f"(ad_type IS NULL OR ad_type IN ({placeholders}))")
+                params.extend(numeric_types)
 
         excluded = sorted(exclude_doc_ids or set())
         if excluded:

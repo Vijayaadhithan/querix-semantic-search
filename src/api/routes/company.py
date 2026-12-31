@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from api.context import SearchRequestContext
 from api.contracts import (
+    SearchCapacityError,
     SearchResponse,
 )
 
@@ -43,6 +44,10 @@ def register_company_routes(
         payload: dict[str, Any],
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> SearchResponse:
+        context.resolve_company_profile(
+            x_api_key,
+            company_endpoint=company_endpoint,
+        )
         request = context.company_search_request(company_endpoint, payload)
         return context.execute_search(
             request,
@@ -70,8 +75,17 @@ def register_company_routes(
                 payload,
             )
             return compatibility_service.search_suggestions(request)
+        except SearchCapacityError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "2"},
+            ) from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc
 
     @application.post(
         "/api/v1/{company_endpoint}/filter-data",
@@ -93,8 +107,17 @@ def register_company_routes(
                 payload,
             )
             return compatibility_service.filter_data(request)
+        except SearchCapacityError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "2"},
+            ) from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc
 
     @application.post(
         "/api/v1/{company_endpoint}/filter-result",
@@ -126,6 +149,23 @@ def register_company_routes(
                 request,
                 user_id=x_user_id,
             )
+        except SearchCapacityError as exc:
+            failure_context = getattr(
+                compatibility_service,
+                "analytics_failure_context",
+                lambda _request: {},
+            )(request)
+            compatibility_service.product_search_service.record_search_failure(
+                request.searchTerm,
+                duration_ms=(time.perf_counter() - search_started) * 1000,
+                error_type=type(exc).__name__,
+                context=failure_context,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "2"},
+            ) from exc
         except RuntimeError as exc:
             failure_context = getattr(
                 compatibility_service,
@@ -138,7 +178,10 @@ def register_company_routes(
                 error_type=type(exc).__name__,
                 context=failure_context,
             )
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc
         except Exception as exc:
             failure_context = getattr(
                 compatibility_service,
@@ -184,5 +227,14 @@ def register_company_routes(
             ).usage_summary(month)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except SearchCapacityError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "2"},
+            ) from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc

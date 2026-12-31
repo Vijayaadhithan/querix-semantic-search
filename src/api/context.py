@@ -106,7 +106,15 @@ class SearchRequestContext:
         try:
             return self.application.state.tenant_service_pool.get(profile.company_id)
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            LOGGER.exception(
+                "tenant_service_load status=failed company=%s error_type=%s",
+                profile.company_id,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc
 
     def resolve_compatibility_service(
         self,
@@ -275,7 +283,10 @@ class SearchRequestContext:
                 type(exc).__name__,
                 len(request.query or ""),
             )
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc
         except Exception as exc:
             record_processing_failure(exc)
             LOGGER.exception(

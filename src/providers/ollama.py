@@ -1,4 +1,5 @@
 import re
+import threading
 
 import requests
 
@@ -9,6 +10,9 @@ from core.settings import (
     OLLAMA_KEEP_ALIVE,
     OLLAMA_QUERY_TIMEOUT_SECONDS,
 )
+from providers.query_transport import pooled_http_adapter, thread_http_session
+
+_ORIGINAL_REQUESTS_POST = requests.post
 
 
 def resolve_embedding_model_revision(timeout: float = 5.0) -> str:
@@ -90,7 +94,23 @@ class OllamaProvider:
         self.base_url = base_url.rstrip("/")
         self.embedding_model = embedding_model
         self.keep_alive = normalize_keep_alive(keep_alive)
-        self.last_embedding_metrics: dict[str, float] = {}
+        self._state = threading.local()
+        self._http_adapter = pooled_http_adapter()
+
+    @property
+    def last_embedding_metrics(self) -> dict[str, float]:
+        return dict(getattr(self._state, "last_embedding_metrics", {}))
+
+    @last_embedding_metrics.setter
+    def last_embedding_metrics(self, value: dict[str, float]) -> None:
+        self._state.last_embedding_metrics = dict(value)
+
+    def _post(self, *args, **kwargs):
+        if requests.post is _ORIGINAL_REQUESTS_POST:
+            return thread_http_session(self._state, self._http_adapter).post(
+                *args, **kwargs
+            )
+        return requests.post(*args, **kwargs)
 
     def embed_text(self, text: str) -> list[float]:
         return self.embed_texts(
@@ -104,7 +124,7 @@ class OllamaProvider:
         timeout: int = 300,
     ) -> list[list[float]]:
         try:
-            response = requests.post(
+            response = self._post(
                 f"{self.base_url}/api/embed",
                 json={
                     "model": self.embedding_model,
@@ -114,14 +134,18 @@ class OllamaProvider:
                 timeout=timeout,
             )
             response.raise_for_status()
+            payload = response.json()
         except requests.RequestException as exc:
             raise RuntimeError(
                 f"Cannot get embeddings from Ollama at {self.base_url}. "
                 f"Start Ollama and confirm '{self.embedding_model}' is installed."
                 f"{ollama_error_detail(exc)}"
             ) from exc
+        except ValueError as exc:
+            raise RuntimeError("Ollama returned invalid JSON.") from exc
 
-        payload = response.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError("Ollama returned an invalid embedding response.")
         self.last_embedding_metrics = ollama_timing_metrics(payload)
         embeddings = payload.get("embeddings")
         if not embeddings or len(embeddings) != len(texts):

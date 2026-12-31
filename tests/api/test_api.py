@@ -722,8 +722,8 @@ def test_concurrent_identical_queries_wait_for_first_search():
         futures = [first, second]
         responses = [future.result() for future in futures]
 
-    assert len(engine.calls) == 2
-    assert any(response.cached for response in responses)
+    assert len(engine.calls) == 1
+    assert [response.cached for response in responses] == [False, True]
 
 
 def test_search_monitor_reports_safe_success_and_failure_summaries():
@@ -1920,3 +1920,127 @@ def test_admin_status_requires_separate_key_and_hides_queries(
     assert "private customer query" not in events.text
     assert failed_events.status_code == 200
     assert failed_events.json()["events"] == []
+
+
+def test_coalesce_key_ignores_speculative_future_and_plan_timings():
+    from concurrent.futures import Future
+
+    key_one = ProductSearchService._coalesce_key(
+        "  Camera  ",
+        {
+            "limit": 200,
+            "resolved_filters": {"categorical": {"city_id": 129}},
+            "allowed_ad_types": {"1"},
+            "speculative_embedding_future": Future(),
+            "planned_result": {
+                "query_plan": {"sort_order": None, "execution_path": "semantic"},
+                "seconds": 0.123,
+            },
+        },
+    )
+    key_two = ProductSearchService._coalesce_key(
+        "camera",
+        {
+            "limit": 200,
+            "resolved_filters": {"categorical": {"city_id": 129}},
+            "allowed_ad_types": {"1"},
+            "speculative_embedding_future": Future(),
+            "planned_result": {
+                "query_plan": {"sort_order": None, "execution_path": "semantic"},
+                "seconds": 0.987,
+            },
+        },
+    )
+    key_sorted = ProductSearchService._coalesce_key(
+        "camera",
+        {
+            "limit": 200,
+            "resolved_filters": {"categorical": {"city_id": 129}},
+            "allowed_ad_types": {"1"},
+            "planned_result": {
+                "query_plan": {"sort_order": "price_asc", "execution_path": "semantic"},
+            },
+        },
+    )
+    assert key_one == key_two
+    assert key_one != key_sorted
+
+
+def test_company_search_authenticates_before_slug_or_schema_validation(tmp_path):
+    alpha = tenant_profile(tmp_path, "alpha")
+    registry = TenantRegistry({"alpha": alpha}, api_keys={"alpha": ["alpha-key"]})
+    app = create_app(
+        tenant_registry=registry,
+        tenant_engine_factory=lambda *_args: FakeEngine(),
+        preload_models=False,
+    )
+    with TestClient(app) as client:
+        missing_key = client.post(
+            "/api/v1/alpha/search",
+            json={"unexpected_field": "probe"},
+        )
+        unknown_slug = client.post(
+            "/api/v1/does-not-exist/search",
+            json={"query": "bike"},
+        )
+    assert missing_key.status_code == 401
+    assert unknown_slug.status_code == 401
+
+
+def test_runtime_errors_hide_internal_details_and_usage_errors_do_not_crash():
+    class FailingUsageStore:
+        def record(self, **_kwargs):
+            raise RuntimeError("sqlite disk full")
+
+    service = ProductSearchService(
+        FakeEngine(),
+        max_results=20,
+        usage_store=FailingUsageStore(),  # type: ignore[arg-type]
+    )
+    response = service.search(SearchRequest(query="camera", page_size=5))
+    assert response.usage["tracked"] is False
+    assert len(response.items) > 0
+
+    class ExplodingEngine(FakeEngine):
+        def search(self, query, limit=None):
+            raise RuntimeError("secret internal url http://ollama:11434")
+
+    app = create_app(
+        service=ProductSearchService(ExplodingEngine(), max_results=20),
+        preload_models=False,
+    )
+    with TestClient(app) as client:
+        failed = client.post("/api/v1/search", json={"query": "camera"})
+    assert failed.status_code == 503
+    assert "ollama:11434" not in failed.text
+
+
+def test_concurrent_readiness_probes_coalesce_inflight_check():
+    import time
+
+    calls = 0
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowReadinessService(ProductSearchService):
+        def readiness(self):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            assert release.wait(timeout=2)
+            return {"ok": True, "components": {}}
+
+    app = create_app(
+        service=SlowReadinessService(FakeEngine()),
+        preload_models=False,
+    )
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client.get, "/api/v1/ready")
+        assert entered.wait(timeout=1)
+        second = pool.submit(client.get, "/api/v1/ready")
+        time.sleep(0.05)
+        release.set()
+        responses = [first.result(), second.result()]
+
+    assert calls == 1
+    assert [r.status_code for r in responses] == [200, 200]

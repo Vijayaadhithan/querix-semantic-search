@@ -17,7 +17,7 @@ def register_system_routes(application: FastAPI, context: SearchRequestContext) 
         return readiness_response(application)
 
     @application.get("/api/v1/live", tags=["system"])
-    def live() -> dict[str, str]:
+    async def live() -> dict[str, str]:
         return {"status": "ok"}
 
     @application.get(
@@ -34,7 +34,10 @@ def register_system_routes(application: FastAPI, context: SearchRequestContext) 
                 apply_rate_limit=False,
             ).health()
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc
 
     @application.post(
         "/api/v1/search",
@@ -63,4 +66,7 @@ def register_system_routes(application: FastAPI, context: SearchRequestContext) 
                 company_endpoint=company_endpoint,
             ).health()
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=503,
+                detail="Search service is temporarily unavailable.",
+            ) from exc

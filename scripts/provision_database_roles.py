@@ -22,6 +22,7 @@ from storage.index_layout import (
     city_embeddings_table_name,
     city_membership_table_name,
     compound_filters_table_name,
+    shadow_vector_table,
 )
 from storage.mysql import (
     MySQLRuntimeConfig,
@@ -78,6 +79,7 @@ def _pgvector_table_candidates(base_table: str) -> set[str]:
         f"{base_table}_b",
         f"{base_table}__a",
         f"{base_table}__b",
+        shadow_vector_table(base_table),
     }
 
 
@@ -306,6 +308,9 @@ def provision_postgres(profiles) -> None:
                 cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
                 cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm")
 
+            # Run schema revokes, ownership changes, and table grants atomically
+            # so live API queries never observe a transient permission-denied gap.
+            with connection.transaction(), connection.cursor() as cursor:
                 schemas = {
                     profile.storage.pgvector_database.schema
                     for profile in grouped_profiles

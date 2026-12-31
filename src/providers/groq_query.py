@@ -14,6 +14,7 @@ from core.settings import (
     QUERY_EXTRACT_MAX_OUTPUT_TOKENS,
 )
 from providers.query_transport import (
+    QUERY_FAILURE_COOLDOWN_SECONDS,
     QueryModelUnavailableError,
     QueryProviderTransport,
     _effective_timeout,
@@ -157,6 +158,7 @@ class GroqProvider(QueryProviderTransport):
             )
         except requests.HTTPError as exc:
             metrics.update(_http_error_metrics(exc))
+            self._cooldown_for_http_error(model, exc)
             if metrics["http_status"] == 400:
                 # Keep provider diagnostics without logging the request,
                 # error message, or failed generation echoed by Groq.
@@ -174,12 +176,14 @@ class GroqProvider(QueryProviderTransport):
         except QueryModelUnavailableError:
             raise
         except requests.Timeout as exc:
+            self.set_cooldown(model, QUERY_FAILURE_COOLDOWN_SECONDS)
             raise QueryModelUnavailableError(
                 model,
                 provider="groq",
                 reason=_timeout_reason(),
             ) from exc
         except requests.ConnectionError as exc:
+            self.set_cooldown(model, QUERY_FAILURE_COOLDOWN_SECONDS)
             raise QueryModelUnavailableError(
                 model,
                 provider="groq",

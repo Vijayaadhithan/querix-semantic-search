@@ -8,6 +8,7 @@ import queue
 import re
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from core.tenant_config import TenantProfile
@@ -30,6 +31,7 @@ _DIAGNOSTICS_STOP = object()
 
 class GainrCompatibilityService:
     _ZERO_RESULT_DIAGNOSTICS_QUEUE_CAPACITY = 64
+    _MEMORY_CACHE_MAX_ENTRIES = 2048
 
     def __init__(
         self,
@@ -58,7 +60,9 @@ class GainrCompatibilityService:
         self._category_id_index = (
             category_id_index() if callable(category_id_index) else {}
         )
-        self._memory_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._memory_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = (
+            OrderedDict()
+        )
         self._lock = threading.RLock()
         self._diagnostics_queue: queue.Queue = queue.Queue(
             maxsize=self._ZERO_RESULT_DIAGNOSTICS_QUEUE_CAPACITY
@@ -129,6 +133,7 @@ class GainrCompatibilityService:
             if expires_at <= time.monotonic():
                 del self._memory_cache[key]
                 return None
+            self._memory_cache.move_to_end(key)
             return copy.deepcopy(value)
 
     def _set_cached(
@@ -152,11 +157,25 @@ class GainrCompatibilityService:
         value: dict[str, Any],
         ttl_seconds: int,
     ) -> None:
+        now = time.monotonic()
         with self._lock:
             self._memory_cache[key] = (
-                time.monotonic() + ttl_seconds,
+                now + ttl_seconds,
                 copy.deepcopy(value),
             )
+            self._memory_cache.move_to_end(key)
+            if len(self._memory_cache) > self._MEMORY_CACHE_MAX_ENTRIES:
+                expired = [
+                    cached_key
+                    for cached_key, (expires_at, _cached_value) in (
+                        self._memory_cache.items()
+                    )
+                    if expires_at <= now
+                ]
+                for expired_key in expired:
+                    del self._memory_cache[expired_key]
+            while len(self._memory_cache) > self._MEMORY_CACHE_MAX_ENTRIES:
+                self._memory_cache.popitem(last=False)
 
     def search_suggestions(
         self,
@@ -312,6 +331,25 @@ class GainrCompatibilityService:
             effective[field_name] = value
         if explicit.ad_type:
             ignored["target_ad_type"] = planned["query_plan"].get("target_ad_type")
+        if (
+            request.searchTerm
+            and planned["query_plan"].get("execution_path") == "deterministic_filter"
+            and ("main_category_name" in ignored or "subcategory_name" in ignored)
+        ):
+            # A matching parent alone cannot express a more specific query
+            # such as "Bike" within "Automobiles".
+            if "subcategory_name" in ignored:
+                name_key, selected_id = "subcategory_name", explicit.subcategory_id
+            else:
+                name_key, selected_id = "main_category_name", explicit.category_id
+            inferred_name = ignored[name_key]
+            mapped_id = None
+            if isinstance(inferred_name, str):
+                normalized = " ".join(inferred_name.casefold().split())
+                mapped_id = self._category_id_index.get(name_key, {}).get(normalized)
+            if mapped_id is None or mapped_id != selected_id:
+                planned["query_plan"]["execution_path"] = "semantic"
+                planned["query_plan"]["route_reason"] = "explicit_category_override"
         return (
             planned,
             effective,
@@ -398,6 +436,7 @@ class GainrCompatibilityService:
             effective.get("categorical")
             or effective.get("min_rental_fee") is not None
             or effective.get("max_rental_fee") is not None
+            or request.filter.category_type not in ("", None)
             or request.filter.fee
             or request.filter.attribute_value
         )

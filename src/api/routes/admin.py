@@ -98,6 +98,7 @@ def register_admin_routes(application: FastAPI, context: SearchRequestContext) -
         company_endpoint: str,
         slot: str | None = Query(default=None, pattern="^(a|b)$"),
         generation: str | None = Query(default=None, min_length=1, max_length=128),
+        force: bool = Query(default=False),
         x_admin_key: str | None = Header(
             default=None,
             alias="X-Admin-Key",
@@ -118,6 +119,11 @@ def register_admin_routes(application: FastAPI, context: SearchRequestContext) -
                     profile.company_id,
                     slot=slot,
                     generation=generation,
+                )
+            if force:
+                return application.state.tenant_service_pool.reload_generation(
+                    profile.company_id,
+                    force=True,
                 )
             return application.state.tenant_service_pool.reload_generation(
                 profile.company_id

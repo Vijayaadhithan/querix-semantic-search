@@ -109,25 +109,9 @@ class GainrPageExecutor:
             )
             database_ms = (time.perf_counter() - database_started) * 1000
             route = "deterministic"
-            usage_store = self.product_search_service.usage_store
             usage_started = time.perf_counter()
-            if usage_store is not None:
-                usage_store.record(
-                    company_id=self.profile.company_id,
-                    provider="internal",
-                    model="deterministic_filter",
-                    operation="search",
-                    status="success",
-                )
+            usage = self.product_search_service._record_usage(planned)
             usage_ms = (time.perf_counter() - usage_started) * 1000
-            usage = {
-                "tracked": usage_store is not None,
-                "model_requests": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "breakdown": [],
-            }
             analytics_result = {
                 **planned,
                 "result_cache_hit": False,
@@ -226,6 +210,9 @@ class GainrPageExecutor:
                 for product_id in result.get("product_ids", []):
                     row = current_rows.get(str(product_id))
                     if row is None:
+                        continue
+                    status = row.get("status")
+                    if status is not None and str(status).strip() != "1":
                         continue
                     deleted_at = row.get("deleted_at")
                     if deleted_at is not None and str(deleted_at).strip():

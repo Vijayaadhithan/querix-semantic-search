@@ -4,6 +4,7 @@ set -Eeuo pipefail
 PROJECT_DIR="${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 BACKUP_ROOT="${BACKUP_ROOT:-/root/backups/semantic-search}"
 LOCK_FILE="${LOCK_FILE:-/tmp/semantic-search-production-backup.lock}"
+BACKUP_KEEP_PREVIOUS="${BACKUP_KEEP_PREVIOUS:-1}"
 
 cd "$PROJECT_DIR"
 python3 scripts/render_service_env.py --production --check
@@ -19,6 +20,13 @@ exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "Another production backup is already running."
   exit 0
+fi
+if [[ -n "${COMPANY_ID:-}" ]]; then
+  exec 8>"/tmp/semantic-search-batch-${COMPANY_ID}.lock"
+  if ! flock -w 600 8; then
+    echo "Timed out waiting for scheduled batch jobs before backup." >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "$BACKUP_ROOT"
@@ -55,13 +63,15 @@ while IFS= read -r -d '' source_path; do
   target_path="$sqlite_root/$relative_path"
   mkdir -p "$(dirname "$target_path")"
   python3 - "$source_path" "$target_path" <<'PY'
+from contextlib import closing
 import sqlite3
 import sys
 
 source_path, target_path = sys.argv[1:]
-with sqlite3.connect(f"file:{source_path}?mode=ro", uri=True) as source:
-    with sqlite3.connect(target_path) as target:
-        source.backup(target)
+with closing(sqlite3.connect(source_path, timeout=30)) as source:
+    source.execute("PRAGMA query_only=ON")
+    with closing(sqlite3.connect(target_path, timeout=30)) as target:
+        source.backup(target, pages=100, sleep=0.05)
         result = target.execute("PRAGMA quick_check").fetchone()
         if not result or result[0] != "ok":
             raise SystemExit(f"SQLite quick_check failed for {source_path}")
@@ -107,7 +117,13 @@ if ! mv "$work_dir" "$final_dir"; then
   exit 1
 fi
 work_dir=""
-rm -rf -- "$previous_dir"
+retained_previous="$BACKUP_ROOT/previous"
+if [[ "$BACKUP_KEEP_PREVIOUS" == "1" && -d "$previous_dir" ]]; then
+  rm -rf -- "$retained_previous"
+  mv "$previous_dir" "$retained_previous"
+else
+  rm -rf -- "$previous_dir"
+fi
 trap - EXIT
 
 echo "Production backup complete: ${final_dir}"

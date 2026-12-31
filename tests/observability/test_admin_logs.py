@@ -17,6 +17,36 @@ def test_sanitize_log_message_redacts_common_credentials():
     assert message.count("[REDACTED]") == 4
 
 
+def test_sanitize_log_message_redacts_json_cookies_and_password_only_urls():
+    message = sanitize_log_message(
+        '{"api_key": "json-secret", "password": "pw"} '
+        "Cookie: session=abc123; "
+        "redis://:redis-pass@redis:6379/0"
+    )
+    assert "json-secret" not in message
+    assert "pw" not in message
+    assert "abc123" not in message
+    assert "redis-pass" not in message
+
+
+def test_failed_admin_logs_requests_remain_recorded():
+    buffer = AdminLogBuffer(capacity=10)
+    logger = logging.getLogger("uvicorn.access")
+    original_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(buffer)
+    try:
+        logger.info('127.0.0.1:1234 - "GET /api/v1/admin/logs HTTP/1.1" 200')
+        logger.warning('127.0.0.1:1235 - "GET /api/v1/admin/logs HTTP/1.1" 401')
+        snapshot = buffer.snapshot(limit=10, minimum_level="INFO")
+        assert snapshot["retained"] == 1
+        assert snapshot["events"][0]["message"].endswith(" 401")
+    finally:
+        logger.removeHandler(buffer)
+        logger.setLevel(original_level)
+        buffer.close()
+
+
 def test_admin_log_buffer_is_bounded_and_supports_incremental_polling():
     buffer = AdminLogBuffer(capacity=2)
     logger = logging.getLogger("admin-log-buffer-test")

@@ -39,7 +39,7 @@ from search.planner import (
 from storage.database import fetch_product_types_by_ids, fetch_products_by_ids
 
 LOGGER = logging.getLogger("uvicorn.error")
-RESULT_CACHE_SCHEMA_VERSION = "v31"
+RESULT_CACHE_SCHEMA_VERSION = "v32"
 QUERY_PLAN_CACHE_SCHEMA_VERSION = "v21"
 SPECULATIVE_EMBEDDING_DELAY_SECONDS = 0.025
 
@@ -202,18 +202,31 @@ class SearchEngineSupportMixin:
         resolved_filters: dict | None = None,
         allowed_ad_types: set[str] | None = None,
         ranking_window: int | None = None,
+        sort_order: str | None = None,
     ) -> str:
         version_parts = (
             RESULT_CACHE_SCHEMA_VERSION,
             self.company_id or "legacy",
             str(getattr(self, "index_generation", "legacy-a")),
             str(self.bm25_index.revision()),
-            str(self.bm25_index.count()),
             str(getattr(self, "city_vector_exact_filter_max_rows", None)),
             str(bool(getattr(self.collection, "_compound_filters_sql", None))),
+            str(bool(getattr(self.collection, "_city_embeddings_sql", None))),
+            str(bool(getattr(self.collection, "_city_membership_sql", None))),
             str(getattr(self.collection, "city_inline_max_rows", 0)),
+            str(getattr(self, "vector_post_filter_metadata", False)),
+            str(getattr(self, "semantic_related_tail_enabled", True)),
+            str(
+                getattr(
+                    self,
+                    "semantic_related_tail_requires_explicit_category",
+                    False,
+                )
+            ),
+            str(getattr(self, "reranker_relative_score_floor", 0.0)),
             str(limit),
             str(ranking_window),
+            str(sort_order or ""),
             RERANK_MODEL,
             ",".join(RERANK_PROVIDER_ORDER),
             VOYAGE_RERANK_MODEL,
@@ -245,6 +258,7 @@ class SearchEngineSupportMixin:
         ranking_window: int | None = None,
         hydrate_products: bool = True,
         supplemental_digests: dict[str, str] | None = None,
+        sort_order: str | None = None,
     ) -> dict | None:
         if not RESULT_CACHE_ENABLED or self.shared_plan_cache is None:
             return None
@@ -255,6 +269,7 @@ class SearchEngineSupportMixin:
             resolved_filters,
             allowed_ad_types,
             ranking_window,
+            sort_order=sort_order,
         )
         cached = self.shared_plan_cache.get_json(
             self._cache_namespace("search_result"),
@@ -372,6 +387,7 @@ class SearchEngineSupportMixin:
         allowed_ad_types: set[str] | None = None,
         ranking_window: int | None = None,
         supplemental_digests: dict[str, str] | None = None,
+        sort_order: str | None = None,
     ) -> None:
         if (
             not RESULT_CACHE_ENABLED
@@ -415,6 +431,7 @@ class SearchEngineSupportMixin:
                 resolved_filters,
                 allowed_ad_types,
                 ranking_window,
+                sort_order=sort_order,
             ),
             payload,
             RESULT_CACHE_TTL_SECONDS,

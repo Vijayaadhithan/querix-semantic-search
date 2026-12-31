@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, suppress
 from datetime import UTC, datetime, timedelta
@@ -76,11 +77,15 @@ def utc_now_iso() -> str:
 
 
 class AnalyticsSnapshotStore:
+    _FACET_CACHE_MAX_ENTRIES = 128
+
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._facet_cache: dict[tuple[str, str, bool], dict[str, Any]] = {}
+        self._facet_cache: OrderedDict[tuple[str, str, bool], dict[str, Any]] = (
+            OrderedDict()
+        )
         self._initialize()
         interrupted = self.reconcile_stale_refreshes()
         if interrupted:
@@ -95,7 +100,10 @@ class AnalyticsSnapshotStore:
         return analytics_connection(self.path)
 
     def _initialize(self) -> None:
+        new_database = not self.path.exists()
         with self._connection() as connection:
+            if new_database:
+                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             initialize_snapshot_schema(connection)
 
     def begin_refresh(self, company_id: str) -> str:
@@ -208,22 +216,24 @@ class AnalyticsSnapshotStore:
     ) -> str:
         version = uuid.uuid4().hex
         with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            previous = connection.execute(
+                """
+                SELECT active_version
+                FROM analytics_snapshots
+                WHERE company_id = ?
+                """,
+                (company_id,),
+            ).fetchone()
             try:
-                previous = connection.execute(
-                    """
-                    SELECT active_version
-                    FROM analytics_snapshots
-                    WHERE company_id = ?
-                    """,
-                    (company_id,),
-                ).fetchone()
                 inserted_query_records = 0
                 for query_batch in _query_record_batches(
                     company_id,
                     version,
                     query_records,
                 ):
+                    # Release the SQLite writer lock between batches so portal
+                    # sessions and readiness probes are not starved.
+                    connection.execute("BEGIN IMMEDIATE")
                     connection.executemany(
                         """
                         INSERT INTO analytics_query_records (
@@ -242,6 +252,7 @@ class AnalyticsSnapshotStore:
                         """,
                         query_batch,
                     )
+                    connection.commit()
                     inserted_query_records += len(query_batch)
                 if (
                     expected_query_records is not None
@@ -252,10 +263,6 @@ class AnalyticsSnapshotStore:
                         f"{inserted_query_records} records; expected "
                         f"{expected_query_records}"
                     )
-                # Commit the invisible candidate before expensive preparation.
-                # Readers keep using the old active version, and authentication
-                # can still write sessions while dashboard summaries are built.
-                connection.commit()
                 if prepare_views is not None:
                     prepare_views(self, version)
                 connection.execute("BEGIN IMMEDIATE")
@@ -310,28 +317,10 @@ class AnalyticsSnapshotStore:
                     """,
                     (utc_now_iso(), json_dumps(source_rows), run_id),
                 )
-                if previous is not None:
-                    connection.execute(
-                        """
-                        DELETE FROM analytics_query_records
-                        WHERE company_id = ?
-                          AND snapshot_version = ?
-                        """,
-                        (company_id, previous["active_version"]),
-                    )
-                    connection.execute(
-                        "DELETE FROM analytics_activity "
-                        "WHERE company_id = ? AND snapshot_version = ?",
-                        (company_id, previous["active_version"]),
-                    )
-                    connection.execute(
-                        "DELETE FROM analytics_prepared_views "
-                        "WHERE company_id = ? AND snapshot_version = ?",
-                        (company_id, previous["active_version"]),
-                    )
                 connection.commit()
             except Exception:
-                connection.rollback()
+                with suppress(sqlite3.Error):
+                    connection.rollback()
                 # Candidate rows may already be committed, but are never active
                 # until every prepared view succeeds.
                 with connection:
@@ -351,13 +340,49 @@ class AnalyticsSnapshotStore:
                         (company_id, version),
                     )
                 raise
+            # After publication, cleanup must never enter the failed-candidate
+            # handler. A later successful publish retries any deferred sweep.
+            self._cleanup_old_snapshots(connection, company_id)
         with self._lock:
-            self._facet_cache = {
-                key: value
+            self._facet_cache = OrderedDict(
+                (key, value)
                 for key, value in self._facet_cache.items()
                 if key[0] != company_id
-            }
+            )
         return version
+
+    @staticmethod
+    def _cleanup_old_snapshots(connection: sqlite3.Connection, company_id: str) -> None:
+        try:
+            for table in (
+                "analytics_query_records",
+                "analytics_activity",
+                "analytics_prepared_views",
+            ):
+                # Check the active version and any concurrent refresh inside
+                # each atomic delete. Another process can publish between tables.
+                connection.execute(
+                    f"""
+                    DELETE FROM {table}
+                    WHERE company_id = ?
+                      AND snapshot_version != (
+                          SELECT active_version FROM analytics_snapshots
+                          WHERE company_id = ?
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM analytics_refresh_runs
+                          WHERE company_id = ? AND status = 'running'
+                      )
+                    """,
+                    (company_id, company_id, company_id),
+                )
+            connection.execute("PRAGMA incremental_vacuum")
+        except sqlite3.Error as exc:
+            LOGGER.warning(
+                "Analytics snapshot cleanup deferred company=%s error_type=%s",
+                company_id,
+                type(exc).__name__,
+            )
 
     def save_prepared_view(
         self,
@@ -557,6 +582,8 @@ class AnalyticsSnapshotStore:
             cache_key = (company_id, version, internal)
             with self._lock:
                 cached = self._facet_cache.get(cache_key)
+                if cached is not None:
+                    self._facet_cache.move_to_end(cache_key)
             if cached is not None:
                 return {
                     "company_id": company_id,
@@ -570,7 +597,17 @@ class AnalyticsSnapshotStore:
             if facets is None:
                 facets = self.build_query_facets(company_id, version, internal=internal)
         with self._lock:
+            stale_keys = [
+                key
+                for key in self._facet_cache
+                if key[0] == company_id and key[2] == internal and key[1] != version
+            ]
+            for stale_key in stale_keys:
+                del self._facet_cache[stale_key]
             self._facet_cache[cache_key] = facets
+            self._facet_cache.move_to_end(cache_key)
+            while len(self._facet_cache) > self._FACET_CACHE_MAX_ENTRIES:
+                self._facet_cache.popitem(last=False)
         return {
             "company_id": company_id,
             "snapshot_version": version,

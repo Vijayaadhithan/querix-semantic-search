@@ -21,6 +21,16 @@ FILTER_INDEX_KEYS = (
 
 
 COMPOUND_KEYS = (*FILTER_INDEX_KEYS, "main_category_id")
+COMPOUND_INDEXED_KEYS = frozenset(
+    {
+        "city_id",
+        "subcategory_name",
+        "main_category_name",
+        "subcategory_id",
+        "rental_duration",
+        "main_category_id",
+    }
+)
 
 
 def _metadata_key_literal(key: str) -> str:
@@ -35,7 +45,7 @@ def _has_rental_fee_range(where: dict[str, Any] | None) -> bool:
     if "$and" in where:
         return any(_has_rental_fee_range(child) for child in where["$and"])
     fee = where.get("rental_fee")
-    return isinstance(fee, dict) and bool(fee.keys() & {"$gte", "$lte"})
+    return isinstance(fee, dict) and bool(fee.keys() & {"$gt", "$gte", "$lte"})
 
 
 def _metadata_filter_sql(
@@ -83,8 +93,12 @@ def _metadata_filter_sql(
                     placeholders = ", ".join(["%s"] * len(values))
                     clauses.append(f"{text_expression} IN ({placeholders})")
                     params.extend(values)
-            elif operator in {"$gte", "$lte"}:
-                comparator = ">=" if operator == "$gte" else "<="
+            elif operator in {"$gt", "$gte", "$lte"}:
+                comparator = {
+                    "$gt": ">",
+                    "$gte": ">=",
+                    "$lte": "<=",
+                }[operator]
                 if key == "rental_fee" and column:
                     clauses.append(f"{column} {comparator} %s")
                     params.append(float(value))
@@ -135,6 +149,8 @@ def _metadata_matches_where(
             numeric_actual = float(actual)
         except (TypeError, ValueError):
             return False
+        if "$gt" in expected and numeric_actual <= float(expected["$gt"]):
+            return False
         if "$gte" in expected and numeric_actual < float(expected["$gte"]):
             return False
         if "$lte" in expected and numeric_actual > float(expected["$lte"]):
@@ -176,16 +192,28 @@ def _rows_equivalent(
     return True
 
 
-def supports_compound_filters(where: dict[str, Any]) -> bool:
-    """Only text equality/membership and numeric fee ranges are projected."""
+def _has_indexed_compound_key(where: dict[str, Any]) -> bool:
     if "$and" in where:
-        return all(supports_compound_filters(child) for child in where["$and"])
+        return any(_has_indexed_compound_key(child) for child in where["$and"])
+    return any(key in COMPOUND_INDEXED_KEYS for key in where)
+
+
+def _compound_predicates_supported(where: dict[str, Any]) -> bool:
+    if "$and" in where:
+        return all(_compound_predicates_supported(child) for child in where["$and"])
     for key, value in where.items():
         if key == "rental_fee":
-            if not isinstance(value, dict) or not value.keys() <= {"$gte", "$lte"}:
+            if not isinstance(value, dict) or not (
+                value and value.keys() <= {"$gt", "$gte", "$lte"}
+            ):
                 return False
         elif key not in COMPOUND_KEYS or (
             isinstance(value, dict) and value.keys() != {"$in"}
         ):
             return False
     return True
+
+
+def supports_compound_filters(where: dict[str, Any]) -> bool:
+    """Only indexed text equality/membership and numeric fee ranges are projected."""
+    return _compound_predicates_supported(where) and _has_indexed_compound_key(where)
