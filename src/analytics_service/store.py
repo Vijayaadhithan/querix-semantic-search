@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import sleep
 from typing import Any
 
 from analytics_service.serialization import (
@@ -35,6 +36,7 @@ __all__ = (
 LOGGER = logging.getLogger(__name__)
 STALE_REFRESH_AFTER = timedelta(hours=6)
 QUERY_RECORD_BATCH_SIZE = 1_000
+_CLEANUP_BATCH_SIZE = 250
 
 
 def _query_record_batches(
@@ -359,24 +361,53 @@ class AnalyticsSnapshotStore:
                 "analytics_activity",
                 "analytics_prepared_views",
             ):
-                # Check the active version and any concurrent refresh inside
-                # each atomic delete. Another process can publish between tables.
-                connection.execute(
+                # Find stale versions outside the write transaction. Equality
+                # on (company_id, snapshot_version) lets each batch seek to
+                # the next old rows without scanning the active snapshot.
+                versions = connection.execute(
                     f"""
-                    DELETE FROM {table}
+                    SELECT DISTINCT snapshot_version FROM {table}
                     WHERE company_id = ?
                       AND snapshot_version != (
                           SELECT active_version FROM analytics_snapshots
                           WHERE company_id = ?
                       )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM analytics_refresh_runs
-                          WHERE company_id = ? AND status = 'running'
-                      )
                     """,
-                    (company_id, company_id, company_id),
-                )
-            connection.execute("PRAGMA incremental_vacuum")
+                    (company_id, company_id),
+                ).fetchall()
+                for (version,) in versions:
+                    while True:
+                        # Autocommit each batch and recheck publication and
+                        # refresh state inside the same atomic statement.
+                        deleted = connection.execute(
+                            f"""
+                            DELETE FROM {table} WHERE rowid IN (
+                                SELECT rowid FROM {table}
+                                WHERE company_id = ? AND snapshot_version = ?
+                                  AND snapshot_version != (
+                                      SELECT active_version FROM analytics_snapshots
+                                      WHERE company_id = ?
+                                  )
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM analytics_refresh_runs
+                                      WHERE company_id = ? AND status = 'running'
+                                  )
+                                LIMIT ?
+                            )
+                            """,
+                            (
+                                company_id,
+                                version,
+                                company_id,
+                                company_id,
+                                _CLEANUP_BATCH_SIZE,
+                            ),
+                        ).rowcount
+                        if deleted < _CLEANUP_BATCH_SIZE:
+                            break
+                        # Give waiting login/session and readiness writers a turn.
+                        sleep(0.01)
+            connection.execute("PRAGMA incremental_vacuum(128)")
         except sqlite3.Error as exc:
             LOGGER.warning(
                 "Analytics snapshot cleanup deferred company=%s error_type=%s",

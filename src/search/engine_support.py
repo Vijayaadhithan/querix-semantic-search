@@ -40,7 +40,7 @@ from storage.database import fetch_product_types_by_ids, fetch_products_by_ids
 
 LOGGER = logging.getLogger("uvicorn.error")
 RESULT_CACHE_SCHEMA_VERSION = "v32"
-QUERY_PLAN_CACHE_SCHEMA_VERSION = "v21"
+QUERY_PLAN_CACHE_SCHEMA_VERSION = "v22"
 SPECULATIVE_EMBEDDING_DELAY_SECONDS = 0.025
 
 

@@ -29,6 +29,26 @@ _BOOST_ADS_TABLE = quote_mysql_identifier("boost_ads")
 _CATALOG_CITY_PAGE_INDEX = "idx_ads_search_ready_10"
 
 
+def _price_order(sort_by: int | str | None, tie_breaker: str) -> str:
+    """Apply the user's price selection across all eligible IDs before paging."""
+    direction = {1: "ASC", 2: "DESC"}.get(sort_by)
+    if not direction:
+        return tie_breaker
+    return (
+        "CASE WHEN sr.rental_fee IS NULL OR sr.rental_fee <= 1 "
+        f"THEN 1 ELSE 0 END, sr.rental_fee {direction}, {tie_breaker}"
+    )
+
+
+def _rank_expression(sort_by: int | str | None, count: int) -> str:
+    placeholders = ", ".join("%s" for _ in range(count))
+    rank = f"FIELD(sr.id, {placeholders})"
+    if sort_by in (1, 2):
+        # The joined adapter must preserve this ordering in its outer query.
+        return f"ROW_NUMBER() OVER (ORDER BY {_price_order(sort_by, rank)})"
+    return rank
+
+
 def _transient_mysql_read_error_code(exc: Exception) -> int | None:
     """Return a retryable disconnect code without hiding other SQL failures."""
     if exc.__class__.__name__ != "OperationalError" or not exc.args:
@@ -309,16 +329,15 @@ class GainrDatabaseRepository:
             f"FROM {self.search_table} AS sr "
             f"JOIN {self.result_table} AS a ON a.id = sr.id "
         )
-        order = {
-            "price_asc": (
-                "CASE WHEN sr.rental_fee IS NULL OR sr.rental_fee <= 1 "
-                "THEN 1 ELSE 0 END, sr.rental_fee ASC, sr.id DESC"
-            ),
-            "price_desc": (
-                "CASE WHEN sr.rental_fee IS NULL OR sr.rental_fee <= 1 "
-                "THEN 1 ELSE 0 END, sr.rental_fee DESC, sr.id DESC"
-            ),
-        }.get(sort_order, "sr.updated_at DESC, sr.id DESC")
+        price_sort = {"price_asc": 1, "price_desc": 2}.get(sort_order)
+        explicit_price = request_filter.sort_by in (1, 2)
+        order = "sr.id DESC"
+        if not explicit_price:
+            order = (
+                _price_order(price_sort, order)
+                if price_sort
+                else "sr.updated_at DESC, sr.id DESC"
+            )
         boosted_ids = sorted(
             boosted_ids or (),
             key=lambda value: (
@@ -341,6 +360,9 @@ class GainrDatabaseRepository:
                     f"CASE WHEN sr.id IN ({placeholders}) THEN 0 ELSE 1 END, {order}"
                 )
             boost_params = tuple(boosted_ids)
+        # Explicit UI price sorts take priority over boosts. For equal
+        # prices retain the boost preference and stable listing ID order.
+        order = _price_order(request_filter.sort_by, order)
         offset = (page - 1) * page_size
         categorical = resolved_filters.get("categorical", {})
         city_with_category_name = (
@@ -592,11 +614,13 @@ class GainrDatabaseRepository:
             allowed_ad_types=allowed_ad_types,
         )
         offset = (page - 1) * page_size
+        rank_expression = _rank_expression(request_filter.sort_by, len(ranked_ids))
         if self.serves_cards_from_search_ready:
             return self._hydrate_ranked_search_ready_page(
                 ranked_ids,
                 where_clause,
                 where_params,
+                rank_expression=rank_expression,
                 offset=offset,
                 page_size=page_size,
             )
@@ -610,7 +634,6 @@ class GainrDatabaseRepository:
             cards_started = time.perf_counter()
             rows = []
             total = 0
-            rank_placeholders = ", ".join("%s" for _ in ranked_ids)
             with connection.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -623,9 +646,7 @@ class GainrDatabaseRepository:
                                sr.city_name AS __city_name,
                                sr.locality_name AS __locality_name,
                                COUNT(*) OVER () AS __eligible_total,
-                               FIELD(
-                                   sr.id, {rank_placeholders}
-                               ) AS __rank_order
+                               {rank_expression} AS __rank_order
                         FROM {self.search_table} AS sr
                         JOIN {self.result_table} AS a ON a.id = sr.id
                         WHERE {where_clause}
@@ -691,11 +712,11 @@ class GainrDatabaseRepository:
         where_clause: str,
         where_params: list[Any],
         *,
+        rank_expression: str,
         offset: int,
         page_size: int,
     ) -> tuple[list[dict], int]:
         started = time.perf_counter()
-        rank_placeholders = ", ".join("%s" for _ in ranked_ids)
         rows: list[dict] = []
         total = 0
         checkout_started = time.perf_counter()
@@ -708,7 +729,7 @@ class GainrDatabaseRepository:
                        sr.city_name AS __city_name,
                        sr.locality_name AS __locality_name,
                        COUNT(*) OVER () AS __eligible_total,
-                       FIELD(sr.id, {rank_placeholders}) AS __rank_order
+                       {rank_expression} AS __rank_order
                 FROM {self.search_table} AS sr
                 WHERE {where_clause}
                 ORDER BY __rank_order

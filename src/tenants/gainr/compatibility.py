@@ -60,6 +60,10 @@ class GainrCompatibilityService:
         self._category_id_index = (
             category_id_index() if callable(category_id_index) else {}
         )
+        paths = getattr(
+            getattr(self.engine, "bm25_index", None), "subcategory_paths", None
+        )
+        self._subcategory_paths = paths() if callable(paths) else set()
         self._memory_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = (
             OrderedDict()
         )
@@ -335,21 +339,12 @@ class GainrCompatibilityService:
             request.searchTerm
             and planned["query_plan"].get("execution_path") == "deterministic_filter"
             and ("main_category_name" in ignored or "subcategory_name" in ignored)
+            and not self._matches_selected_category(ignored, explicit)
         ):
             # A matching parent alone cannot express a more specific query
             # such as "Bike" within "Automobiles".
-            if "subcategory_name" in ignored:
-                name_key, selected_id = "subcategory_name", explicit.subcategory_id
-            else:
-                name_key, selected_id = "main_category_name", explicit.category_id
-            inferred_name = ignored[name_key]
-            mapped_id = None
-            if isinstance(inferred_name, str):
-                normalized = " ".join(inferred_name.casefold().split())
-                mapped_id = self._category_id_index.get(name_key, {}).get(normalized)
-            if mapped_id is None or mapped_id != selected_id:
-                planned["query_plan"]["execution_path"] = "semantic"
-                planned["query_plan"]["route_reason"] = "explicit_category_override"
+            planned["query_plan"]["execution_path"] = "semantic"
+            planned["query_plan"]["route_reason"] = "explicit_category_override"
         return (
             planned,
             effective,
@@ -358,6 +353,30 @@ class GainrCompatibilityService:
                 "ignored_auto_filters": ignored,
             },
         )
+
+    def _matches_selected_category(
+        self, inferred: dict, selected: GainrSearchFilter
+    ) -> bool:
+        parent = inferred.get("main_category_name")
+        child = inferred.get("subcategory_name")
+        parent_id = None
+        if isinstance(parent, str):
+            parent_id = self._category_id_index.get("main_category_name", {}).get(
+                " ".join(parent.casefold().split())
+            )
+            if selected.category_id not in (None, "", parent_id):
+                return False
+        if child is None:
+            return parent_id is not None and parent_id == selected.category_id
+        if not isinstance(child, str) or not isinstance(selected.subcategory_id, int):
+            return False
+        name = " ".join(child.casefold().split())
+        child_id = self._category_id_index.get("subcategory_name", {}).get(name)
+        if child_id is not None:
+            return child_id == selected.subcategory_id
+        # "Acting Driver" occurs in multiple branches. Only an observed
+        # parent/name/ID combination can disambiguate the selected child.
+        return (parent_id, name, selected.subcategory_id) in self._subcategory_paths
 
     def _indexed_catalog_filters(self, resolved_filters: dict) -> dict:
         """Prefer existing numeric category indexes for deterministic SQL."""

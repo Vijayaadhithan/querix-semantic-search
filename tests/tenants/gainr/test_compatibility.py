@@ -15,6 +15,9 @@ from core.tenant_config import (
     TenantRateLimit,
     TenantStorageConfig,
 )
+from search.bm25 import PersistentBM25Index
+from search.planner import deterministic_filter_query_plan, query_filter_value_index
+from search.planner_catalog import resolve_query_filters
 from storage.mysql import MySQLRuntimeConfig
 from tenants.gainr.compatibility import (
     GainrCompatibilityService,
@@ -22,6 +25,7 @@ from tenants.gainr.compatibility import (
     GainrFilterResultRequest,
     GainrSearchFilter,
 )
+from tenants.gainr.policy import GainrSearchPolicy
 
 
 def profile(tmp_path, **compatibility_overrides):
@@ -355,7 +359,7 @@ def test_deployed_gainr_filter_payload_is_accepted_and_mapped(tmp_path):
         "rental_duration": ["Per Day"],
     }
     assert search_kwargs["planned_result"]["query_plan"]["sort_order"] == ("price_asc")
-    assert search_kwargs["hydrate_products"] is True
+    assert search_kwargs["hydrate_products"] is False
     assert repository.ranked_page_call is not None
     assert response["status"] is True
 
@@ -1917,3 +1921,152 @@ def test_catalog_routing_checks_selected_category_identity(
         assert not engine.calls
         assert repo.catalog_call is not None
         assert response["search_meta"]["total_results"] == 41
+
+
+def test_duplicate_child_uses_inferred_parent_and_selected_id(tmp_path):
+    engine = FakeEngine()
+    index = PersistentBM25Index(tmp_path / "driver.sqlite3")
+    engine.bm25_index = index
+    try:
+        index.upsert(
+            [
+                {
+                    "doc_id": child,
+                    "product_id": child,
+                    "content": "Acting Driver",
+                    "main_category_id": parent,
+                    "main_category_name": name,
+                    "subcategory_id": child,
+                    "subcategory_name": "Acting Driver",
+                }
+                for parent, name, child in [
+                    (22, "Automotive Professionals", 574),
+                    (35, "Other Services", 2825),
+                ]
+            ]
+        )
+        values = query_filter_value_index(index)
+
+        def plan(query):
+            qp = deterministic_filter_query_plan(
+                query, values, search_policy=GainrSearchPolicy()
+            )
+            resolved, _ = resolve_query_filters(qp["filters"], values)
+            return {
+                **FakeEngine.plan(engine, query),
+                "query_plan": qp,
+                "resolved_filters": resolved,
+            }
+
+        engine.plan = plan
+        repo = FakeRepository()
+        adapter = GainrCompatibilityService(
+            profile(tmp_path),
+            ProductSearchService(engine, max_results=200, company_id="gainr"),
+            repository=repo,
+        )
+        for selected in (
+            {"subcategory_id": 574},
+            {"category_id": "22", "subcategory_id": "574"},
+        ):
+            response = adapter.filter_results(
+                adapter.parse_filter_result(
+                    {
+                        "searchTerm": "Acting Driver",
+                        "filter": {"city_id": 129, "ad_type": [2], **selected},
+                    }
+                )
+            )
+            assert response["search_meta"]["route"] == "deterministic"
+            assert repo.catalog_call[2]["allowed_ad_types"] == {"2"}
+            assert repo.catalog_call[0]["categorical"]["subcategory_id"] == 574
+        assert not engine.calls
+        for selected in (
+            {"subcategory_id": 2825},
+            {"category_id": 35, "subcategory_id": 574},
+            {"category_id": 22},
+        ):
+            request = adapter.parse_filter_result(
+                {"searchTerm": "Acting Driver", "filter": selected}
+            )
+            assert (
+                adapter._effective_plan(request)[0]["query_plan"]["execution_path"]
+                == "semantic"
+            )
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("sort_by", [1, 2])
+@pytest.mark.parametrize("route", ["catalog", "search_ready", "joined"])
+def test_explicit_price_across_pages(tmp_path, monkeypatch, sort_by, route):
+    """Execute the page SQL against tied prices, a boost and disabled inventory."""
+    repo = GainrDatabaseRepository(
+        profile(tmp_path, serves_cards_from_search_ready=route != "joined")
+    )
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.create_function("FIELD", -1, lambda value, *ids: ids.index(str(value)) + 1)
+    db.executescript("""
+        CREATE TABLE ads(id INTEGER PRIMARY KEY, status INTEGER,
+            deleted_at TEXT, rental_fee REAL);
+        CREATE TABLE ads_search_ready(id INTEGER PRIMARY KEY,is_search_active INTEGER,
+            city_name TEXT,locality_name TEXT,rental_fee REAL);
+        INSERT INTO ads VALUES (1,1,NULL,1500),(2,1,NULL,400),(3,1,NULL,3000),
+            (4,1,NULL,1500),(5,1,NULL,1),(6,1,NULL,NULL),(7,0,NULL,9000);
+        INSERT INTO ads_search_ready SELECT id,1,'Mumbai','',rental_fee FROM ads;
+    """)
+
+    class Cursor:
+        def execute(self, sql, params):
+            self.rows = db.execute(sql.replace("%s", "?"), params)
+
+        def fetchone(self):
+            return dict(self.rows.fetchone())
+
+        def fetchall(self):
+            return [dict(row) for row in self.rows]
+
+    class Connection:
+        @contextmanager
+        def cursor(self):
+            yield Cursor()
+
+    @contextmanager
+    def connection():
+        yield Connection()
+
+    monkeypatch.setattr(repo, "connection", connection)
+    monkeypatch.setattr(repo, "_attach_attributes", lambda *args, **kwargs: {})
+    selected = GainrSearchFilter(sort_by=sort_by)
+    rows = []
+    try:
+        for page in (1, 2, 3):
+            if route == "catalog":
+                cards, total = repo.search_catalog(
+                    {"categorical": {}},
+                    selected,
+                    search_term="",
+                    page=page,
+                    page_size=2,
+                    sort_order="price_asc" if sort_by == 1 else "price_desc",
+                    allowed_ad_types=None,
+                    boosted_ids={"1"},
+                )
+            else:
+                cards, total = repo.hydrate_ranked_page(
+                    [1, 2, 3, 4, 5, 6, 7, "1"],
+                    {"categorical": {}},
+                    selected,
+                    None,
+                    page=page,
+                    page_size=2,
+                )
+            assert total == 6
+            rows.extend(cards)
+        assert [row["id"] for row in rows[:4]] == (
+            [2, 1, 4, 3] if sort_by == 1 else [3, 1, 4, 2]
+        )
+        assert {row["id"] for row in rows[4:]} == {5, 6}
+    finally:
+        db.close()

@@ -197,10 +197,15 @@ For a tenant using this adapter, the canonical `/<company-slug>/search` route ma
 be disabled; clients must use `filter-result` when the tenant contract requires
 it. Structured frontend location IDs are authoritative, and chat text does not
 create hard state, city, or locality constraints.
-Semantic requests keep the ranked vector/BM25 results first, then eligible
+By default, semantic requests keep the ranked vector/BM25 results first, then eligible
 filtered continuation inventory satisfying the same predefined city, locality,
 price, duration, and ad-type constraints. The final page may contain fewer than
 the configured page size when eligible inventory is exhausted.
+
+For Gainr, selecting `filter.sort_by` 1 (ascending) or 2 (descending) orders the
+entire eligible result window by price before pagination. Unpriced listings
+come last. Ranking and boosts can break price ties. A price sort does not
+expand the semantic candidate window.
 
 These routing and relevance changes do not alter the tenant's legacy input or
 output payload. The adapter still emits only its configured public fields and

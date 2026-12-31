@@ -173,6 +173,36 @@ def test_category_id_index_keeps_only_unique_name_mappings(tmp_path):
     assert "bike" not in category_ids["subcategory_name"]
 
 
+def test_literal_parent_beats_plural_variant_of_book_subcategory(tmp_path):
+    index = PersistentBM25Index(tmp_path / "category-collision.sqlite3")
+    try:
+        index.upsert(
+            [
+                product_row(
+                    "car", main_category_name="Automobiles", subcategory_name="Car"
+                ),
+                product_row(
+                    "book", main_category_name="Books", subcategory_name="Automobile"
+                ),
+            ]
+        )
+        values = query_filter_value_index(index)
+        for query, parent, child in [
+            ("Automobiles", "Automobiles", None),
+            ("AUTOMOBILES for rent", "Automobiles", None),
+            ("Automobile", "Books", "Automobile"),
+            ("Car", "Automobiles", "Car"),
+        ]:
+            plan = deterministic_filter_query_plan(
+                query, values, search_policy=GainrSearchPolicy()
+            )
+            assert plan is not None, query
+            assert plan["filters"]["main_category"] == parent
+            assert plan["filters"]["subcategory"] == child
+    finally:
+        index.close()
+
+
 def test_deterministic_filter_plan_accepts_simple_explicit_queries(tmp_path):
     index = build_index(tmp_path / "fast-plan.sqlite3")
     value_index = query_filter_value_index(index)

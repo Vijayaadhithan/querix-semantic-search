@@ -2067,6 +2067,42 @@ def _publish_queries(store, records, prepare_views=None):
     )
 
 
+def test_snapshot_cleanup_yields_to_writers_and_stops_for_refresh(
+    tmp_path, monkeypatch
+):
+    from analytics_service import store as store_module
+
+    store = AnalyticsSnapshotStore(tmp_path / "cleanup-writers.sqlite3")
+    old = _publish_queries(store, [{"request_id": str(i)} for i in range(5)])
+    monkeypatch.setattr(store_module, "_CLEANUP_BATCH_SIZE", 2)
+    other_runs = []
+
+    def start_refresh_between_batches(_delay):
+        assert store.readiness() == {"ok": True}
+        other_runs.append(store.begin_refresh("gainr"))
+
+    monkeypatch.setattr(store_module, "sleep", start_refresh_between_batches)
+    current = _publish_queries(store, [{"request_id": "latest"}])
+    assert len(other_runs) == 1
+    with store._connection() as db:
+        counts = dict(
+            db.execute(
+                "SELECT snapshot_version, count(*) FROM analytics_query_records "
+                "GROUP BY snapshot_version"
+            )
+        )
+        assert counts == {old: 3, current: 1}
+        db.execute(
+            "UPDATE analytics_refresh_runs SET status='interrupted' WHERE run_id=?",
+            (other_runs[0],),
+        )
+        monkeypatch.setattr(store_module, "sleep", lambda _: None)
+        store._cleanup_old_snapshots(db, "gainr")
+        assert [
+            r[0] for r in db.execute("SELECT request_id FROM analytics_query_records")
+        ] == ["latest"]
+
+
 def test_cleanup_failure_preserves_published_snapshot_and_retries(tmp_path, caplog):
     store = AnalyticsSnapshotStore(tmp_path / "cleanup.sqlite3")
     _publish_queries(store, [{"request_id": "old"}])

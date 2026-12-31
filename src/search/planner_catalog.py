@@ -247,9 +247,17 @@ class QueryAnalysis:
             overlaps = int(main_match["start"]) < int(subcategory_match["end"]) and int(
                 subcategory_match["start"]
             ) < int(main_match["end"])
-            if overlaps and int(main_match["width"]) > int(subcategory_match["width"]):
-                # Prefer the complete head concept ("Musical Instruments")
-                # over a shorter overlapping catalog value (Books -> "Music").
+            # A literal main category such as "Automobiles" outranks a
+            # singularized child on the same words (Books -> Automobile).
+            literal_parent = (
+                main_match["start"] == subcategory_match["start"]
+                and main_match["end"] == subcategory_match["end"]
+                and main_match["literal"]
+                and not subcategory_match["literal"]
+            )
+            if literal_parent or (
+                overlaps and int(main_match["width"]) > int(subcategory_match["width"])
+            ):
                 self.exact_values["subcategory"] = None
                 self.category_is_explicit["subcategory"] = False
         self.rental_duration = extract_duration_filter(

@@ -128,6 +128,7 @@ def category_catalog_matches(query: str, values: dict) -> list[dict]:
                     "start": start,
                     "end": end,
                     "width": width,
+                    "literal": query_tokens[start:end] == value_tokens,
                     "explicit": bool(
                         not is_repair_subject_usage(query, actual_value)
                         and (
@@ -145,6 +146,7 @@ def category_catalog_matches(query: str, values: dict) -> list[dict]:
             bool(match["explicit"]),
             int(match["width"]),
             -int(match["start"]),
+            bool(match["literal"]),
             len(str(match["value"])),
         ),
         reverse=True,

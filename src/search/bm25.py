@@ -346,6 +346,19 @@ class PersistentBM25Index:
             }
         return result
 
+    def subcategory_paths(self) -> set[tuple[int, str, int]]:
+        """Keep the parent identity for child names shared by multiple branches."""
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT DISTINCT main_category_id, subcategory_name, subcategory_id "
+                "FROM products WHERE main_category_id IS NOT NULL "
+                "AND subcategory_name IS NOT NULL AND subcategory_id IS NOT NULL"
+            ).fetchall()
+        return {
+            (int(parent), " ".join(str(name).casefold().split()), int(child))
+            for parent, name, child in rows
+        }
+
     def _unique_relationship_index(
         self,
         child_column: str,

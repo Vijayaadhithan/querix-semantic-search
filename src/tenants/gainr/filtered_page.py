@@ -159,11 +159,11 @@ class GainrPageExecutor:
                 # The compatibility repository checks current eligibility and
                 # hydrates the requested 20-row page from the enriched
                 # search-ready projection. Avoid the engine's earlier generic
-                # MySQL hydration unless a price sort needs complete rows. This
-                # removes one remote database round trip from normal semantic
-                # searches without changing ranking or live-ad validation.
+                # MySQL hydration for explicit UI sorts: the page query sorts
+                # the entire eligible window by current fee, including boosts.
                 hydrate_products=(
-                    planned["query_plan"].get("sort_order")
+                    request.filter.sort_by not in (1, 2)
+                    and planned["query_plan"].get("sort_order")
                     in {"price_asc", "price_desc"}
                 ),
             )
@@ -185,7 +185,12 @@ class GainrPageExecutor:
                     bool(result.get("result_cache_hit")),
                 )
             trace_id = str(result.get("trace_id") or "-")
-            if promoted or database_only_filters or not result.get("products"):
+            if (
+                request.filter.sort_by in (1, 2)
+                or promoted
+                or database_only_filters
+                or not result.get("products")
+            ):
                 eligibility_source = "ranked_page"
                 hydration_started = time.perf_counter()
                 rows, total = self.repository.hydrate_ranked_page(
